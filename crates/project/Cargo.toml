@@ -1,0 +1,20 @@
+[package]
+name = "laminis-project"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+laminis-core = { workspace = true }
+laminis-canvas = { workspace = true }
+laminis-scene = { workspace = true }
+
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+image = { workspace = true }
+zip = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+glam = { workspace = true }
+gltf = { workspace = true }
+wgpu = { workspace = true }

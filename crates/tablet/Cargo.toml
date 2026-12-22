@@ -1,0 +1,11 @@
+[package]
+name = "laminis-tablet"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam = { workspace = true }
+octotablet = { workspace = true }
+raw-window-handle = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

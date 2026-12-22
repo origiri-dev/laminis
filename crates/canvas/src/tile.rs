@@ -1,0 +1,357 @@
+//! Sparse 256×256 GPU tile storage, recycling pool, and Copy-on-Write (CoW) grid.
+//!
+//! Every layer stores only the tiles that have actually been painted (`HashMap<TileCoord, Arc<TileTexture>>`).
+//! Undo/redo snapshots hold `Arc<TileTexture>` references with zero GPU copies;
+//! a tile is cloned on the GPU only if a subsequent write mutates a shared tile.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Tile edge length in pixels (256 × 256).
+///
+/// With `Rgba16Float` (8 bytes/pixel), each row is `256 * 8 = 2048` bytes —
+/// an exact multiple of `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT` (256), requiring
+/// zero row padding during GPU/CPU transfers.
+pub const TILE_SIZE: u32 = 256;
+
+/// Internal GPU texture format for all tiles and intermediate buffers:
+/// 16-bit floating-point linear RGBA with premultiplied alpha.
+pub const TILE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Bytes per pixel for `TILE_FORMAT` (`Rgba16Float`).
+pub const TILE_BYTES_PER_PIXEL: u32 = 8;
+
+/// Row byte stride for a single tile (`256 * 8 = 2048`).
+pub const TILE_BYTES_PER_ROW: u32 = TILE_SIZE * TILE_BYTES_PER_PIXEL;
+
+/// Integer tile grid coordinate `(tx, ty)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TileCoord {
+    pub tx: u32,
+    pub ty: u32,
+}
+
+impl TileCoord {
+    #[inline]
+    pub const fn new(tx: u32, ty: u32) -> Self {
+        Self { tx, ty }
+    }
+
+    /// Top-left pixel origin of this tile in canvas coordinates.
+    #[inline]
+    pub const fn pixel_origin(&self) -> (u32, u32) {
+        (self.tx * TILE_SIZE, self.ty * TILE_SIZE)
+    }
+
+    /// Returns the tile coordinate containing pixel `(x, y)`.
+    #[inline]
+    pub const fn from_pixel(x: u32, y: u32) -> Self {
+        Self {
+            tx: x / TILE_SIZE,
+            ty: y / TILE_SIZE,
+        }
+    }
+}
+
+/// Number of tiles along `(x, y)` required to cover a canvas of `width × height`.
+#[inline]
+pub const fn tile_grid_dims(width: u32, height: u32) -> (u32, u32) {
+    let gx = width.div_ceil(TILE_SIZE);
+    let gy = height.div_ceil(TILE_SIZE);
+    (if gx == 0 { 1 } else { gx }, if gy == 0 { 1 } else { gy })
+}
+
+/// Returns every `TileCoord` overlapped by the canvas-space rectangle `[min_x..max_x, min_y..max_y]`,
+/// clamped to the canvas dimensions `(canvas_w, canvas_h)`.
+pub fn tiles_for_rect(
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Vec<TileCoord> {
+    if canvas_w == 0 || canvas_h == 0 || max_x <= 0.0 || max_y <= 0.0 {
+        return Vec::new();
+    }
+    let x0 = (min_x.floor() as i64).clamp(0, canvas_w as i64) as u32;
+    let y0 = (min_y.floor() as i64).clamp(0, canvas_h as i64) as u32;
+    let x1 = (max_x.ceil() as i64).clamp(0, canvas_w as i64) as u32;
+    let y1 = (max_y.ceil() as i64).clamp(0, canvas_h as i64) as u32;
+
+    if x1 <= x0 || y1 <= y0 {
+        return Vec::new();
+    }
+
+    let tx0 = x0 / TILE_SIZE;
+    let ty0 = y0 / TILE_SIZE;
+    let tx1 = (x1 - 1) / TILE_SIZE;
+    let ty1 = (y1 - 1) / TILE_SIZE;
+
+    let mut out = Vec::with_capacity(((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize);
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            out.push(TileCoord::new(tx, ty));
+        }
+    }
+    out
+}
+
+/// A single GPU-resident `256 × 256` `Rgba16Float` tile texture.
+pub struct TileTexture {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+}
+
+impl TileTexture {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Canvas Tile Texture (256x256 Rgba16Float)"),
+            size: wgpu::Extent3d {
+                width: TILE_SIZE,
+                height: TILE_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TILE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self { texture, view }
+    }
+
+    /// Clears this tile to premultiplied transparent zeros `(0, 0, 0, 0)`.
+    pub fn clear(&self, encoder: &mut wgpu::CommandEncoder) {
+        let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Clear Tile"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+}
+
+/// Recycling pool of `256 × 256` GPU tiles to avoid per-stroke allocation spikes.
+pub struct TilePool {
+    free: Vec<TileTexture>,
+    max_pooled: usize,
+}
+
+impl TilePool {
+    pub fn new(max_pooled: usize) -> Self {
+        Self {
+            free: Vec::new(),
+            max_pooled,
+        }
+    }
+
+    /// Acquires a tile without clearing its contents (caller must overwrite all pixels).
+    pub fn acquire_uninitialized(&mut self, device: &wgpu::Device) -> TileTexture {
+        self.free.pop().unwrap_or_else(|| TileTexture::new(device))
+    }
+
+    /// Acquires a transparent-cleared tile ready for rendering.
+    pub fn acquire(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) -> TileTexture {
+        let tile = self.acquire_uninitialized(device);
+        tile.clear(encoder);
+        tile
+    }
+
+    /// Returns a tile to the pool if this `Arc` is the last owner; otherwise just decrements its refcount.
+    pub fn release(&mut self, tile: Arc<TileTexture>) {
+        if let Ok(owned) = Arc::try_unwrap(tile) {
+            if self.free.len() < self.max_pooled {
+                self.free.push(owned);
+            }
+        }
+    }
+
+    /// Releases an optional tile handle.
+    pub fn release_opt(&mut self, tile: Option<Arc<TileTexture>>) {
+        if let Some(t) = tile {
+            self.release(t);
+        }
+    }
+
+    pub fn pooled_count(&self) -> usize {
+        self.free.len()
+    }
+}
+
+/// Sparse map of `TileCoord -> Arc<TileTexture>` supporting zero-copy CoW snapshots.
+#[derive(Clone, Default)]
+pub struct SparseTileGrid {
+    tiles: HashMap<TileCoord, Arc<TileTexture>>,
+}
+
+impl SparseTileGrid {
+    pub fn new() -> Self {
+        Self {
+            tiles: HashMap::new(),
+        }
+    }
+
+    pub fn get(&self, coord: TileCoord) -> Option<&Arc<TileTexture>> {
+        self.tiles.get(&coord)
+    }
+
+    pub fn contains(&self, coord: TileCoord) -> bool {
+        self.tiles.contains_key(&coord)
+    }
+
+    pub fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    pub fn coords(&self) -> impl Iterator<Item = TileCoord> + '_ {
+        self.tiles.keys().copied()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (TileCoord, &Arc<TileTexture>)> + '_ {
+        self.tiles.iter().map(|(&c, t)| (c, t))
+    }
+
+    pub fn insert(&mut self, coord: TileCoord, tile: Arc<TileTexture>) -> Option<Arc<TileTexture>> {
+        self.tiles.insert(coord, tile)
+    }
+
+    pub fn remove(&mut self, coord: TileCoord) -> Option<Arc<TileTexture>> {
+        self.tiles.remove(&coord)
+    }
+
+    /// Ensures `coord` holds a uniquely owned (`strong_count == 1`) tile so the
+    /// caller can mutate it without affecting CoW history snapshots.
+    ///
+    /// - Missing tile -> acquires a transparent tile from `pool`.
+    /// - Shared tile (`strong_count > 1`) -> clones via GPU copy into a pooled tile.
+    /// - Already uniquely owned -> returns it in place.
+    pub fn make_writable(
+        &mut self,
+        coord: TileCoord,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &mut TilePool,
+    ) -> &Arc<TileTexture> {
+        let needs_clone = match self.tiles.get(&coord) {
+            Some(existing) => Arc::strong_count(existing) > 1,
+            None => false,
+        };
+
+        if needs_clone {
+            let src = self.tiles.get(&coord).expect("checked Some").clone();
+            let dst = pool.acquire_uninitialized(device);
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &src.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &dst.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: TILE_SIZE,
+                    height: TILE_SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.tiles.insert(coord, Arc::new(dst));
+        } else if !self.tiles.contains_key(&coord) {
+            let fresh = pool.acquire(device, encoder);
+            self.tiles.insert(coord, Arc::new(fresh));
+        }
+
+        self.tiles.get(&coord).expect("tile was just ensured")
+    }
+
+    /// Takes a zero-copy CoW snapshot of `coords` (incrementing `Arc` refcounts only).
+    pub fn snapshot_tiles(&self, coords: &[TileCoord]) -> Vec<(TileCoord, Option<Arc<TileTexture>>)> {
+        coords
+            .iter()
+            .map(|&c| (c, self.tiles.get(&c).cloned()))
+            .collect()
+    }
+
+    /// Swaps the given tiles into this grid, returning the previous tiles for undo/redo.
+    pub fn swap_tiles(
+        &mut self,
+        incoming: Vec<(TileCoord, Option<Arc<TileTexture>>)>,
+    ) -> Vec<(TileCoord, Option<Arc<TileTexture>>)> {
+        let mut previous = Vec::with_capacity(incoming.len());
+        for (coord, new_tile) in incoming {
+            let old = match new_tile {
+                Some(t) => self.tiles.insert(coord, t),
+                None => self.tiles.remove(&coord),
+            };
+            previous.push((coord, old));
+        }
+        previous
+    }
+
+    /// Releases all tiles in this grid back to `pool`.
+    pub fn clear_into_pool(&mut self, pool: &mut TilePool) {
+        for (_, tile) in self.tiles.drain() {
+            pool.release(tile);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_grid_dims_rounds_up() {
+        assert_eq!(tile_grid_dims(256, 256), (1, 1));
+        assert_eq!(tile_grid_dims(257, 512), (2, 2));
+        assert_eq!(tile_grid_dims(2048, 2048), (8, 8));
+        assert_eq!(tile_grid_dims(4096, 3000), (16, 12));
+    }
+
+    #[test]
+    fn tiles_for_rect_covers_expected_range() {
+        let tiles = tiles_for_rect(250.0, 250.0, 260.0, 260.0, 2048, 2048);
+        assert_eq!(
+            tiles,
+            vec![
+                TileCoord::new(0, 0),
+                TileCoord::new(1, 0),
+                TileCoord::new(0, 1),
+                TileCoord::new(1, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn tiles_for_rect_clamps_to_canvas_bounds() {
+        let tiles = tiles_for_rect(-50.0, -50.0, 10.0, 10.0, 512, 512);
+        assert_eq!(tiles, vec![TileCoord::new(0, 0)]);
+
+        let out = tiles_for_rect(600.0, 600.0, 700.0, 700.0, 512, 512);
+        assert!(out.is_empty());
+    }
+}

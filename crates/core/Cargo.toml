@@ -1,0 +1,12 @@
+[package]
+name = "laminis-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+#= Crates.io
+anyhow = { workspace = true }
+bevy_ecs = { workspace = true }
+glam = { workspace = true }
+gltf = { workspace = true }
+image = { workspace = true }
