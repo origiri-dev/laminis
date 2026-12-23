@@ -74,7 +74,7 @@ impl Canvas {
         display_format: wgpu::TextureFormat,
     ) -> Self {
         let base_layer = Layer::new(1, "Layer 1".into());
-        let tile_pool = TilePool::new(256);
+        let tile_pool = TilePool::new(64);
         let history = HistoryManager::new(64);
         let dab_pipeline = DabPipeline::new(device);
         let composite_pipeline = CompositePipeline::new(device, display_format);
@@ -260,6 +260,7 @@ impl Canvas {
         for idx in indices_desc {
             let mut removed = self.layers.remove(idx);
             let affected: Vec<TileCoord> = removed.tiles.coords().collect();
+            self.history.prune_layer(removed.id, &mut self.tile_pool);
             removed.clear(&mut self.tile_pool);
             self.mark_tiles_dirty(affected);
         }
@@ -388,6 +389,7 @@ impl Canvas {
 
         // 3. Remove upper layer
         let mut removed = self.layers.remove(index);
+        self.history.prune_layer(removed.id, &mut self.tile_pool);
         removed.clear(&mut self.tile_pool);
         self.active_layer_idx = index - 1;
         self.mark_all_occupied_dirty();
@@ -809,6 +811,11 @@ impl Canvas {
         } else {
             false
         }
+    }
+
+    /// Releases all idle pooled GPU tiles (e.g. when moving a document tab to the background).
+    pub fn trim_memory(&mut self) {
+        self.tile_pool.shrink_to(0);
     }
 
     /// Checks whether any visible layer or active scratch has data at `coord`.

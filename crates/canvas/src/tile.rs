@@ -192,6 +192,13 @@ impl TilePool {
     pub fn pooled_count(&self) -> usize {
         self.free.len()
     }
+
+    /// Drops pooled tiles beyond `max_keep` so their GPU memory is freed immediately.
+    pub fn shrink_to(&mut self, max_keep: usize) {
+        if self.free.len() > max_keep {
+            self.free.truncate(max_keep);
+        }
+    }
 }
 
 /// Sparse map of `TileCoord -> Arc<TileTexture>` supporting zero-copy CoW snapshots.
