@@ -6,7 +6,8 @@ struct TileBlendUniforms {
     opacity: f32,
     blend_mode: u32,
     scratch_mode: u32, // 0 = none, 1 = normal, 2 = erase, 3 = normal + alpha_lock
-    flags: u32,        // bit 0: has_clip_mask
+    flags: u32,        // bit 0: has_clip_mask, bit 1: solid_src
+    solid_color: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_blend: TileBlendUniforms;
@@ -82,6 +83,9 @@ fn soft_light_ch(d: f32, s: f32) -> f32 {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let dst = textureSample(t_dst, s_tile, in.uv);
     var src = textureSample(t_src, s_tile, in.uv);
+    if ((u_blend.flags & 2u) != 0u) {
+        src = u_blend.solid_color;
+    }
     let sc = textureSample(t_scratch, s_tile, in.uv);
     let clip_sample = textureSample(t_clip_mask, s_tile, in.uv);
 

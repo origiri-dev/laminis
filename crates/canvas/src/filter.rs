@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::tile::{TILE_FORMAT, TILE_SIZE, TileCoord, TilePool, TileTexture};
+use crate::tile::{TILE_SIZE, TileCoord, TilePool, TileSlot, TileTexture};
 
 const PAD: u32 = 32;
 const PAD_SIZE: u32 = TILE_SIZE + PAD * 2; // 320x320
@@ -134,7 +134,7 @@ pub struct FilterSession {
     /// Immutable pre-filter tile map used as the clean source for every live slider preview.
     pub source_tiles: HashMap<TileCoord, Arc<TileTexture>>,
     /// Full pre-filter CoW snapshot (including neighbor halo tiles) for O(1) cancel or undo push.
-    pub original_snapshot: Vec<(TileCoord, Option<Arc<TileTexture>>)>,
+    pub original_snapshot: Vec<(TileCoord, Option<TileSlot>)>,
     /// Coordinates targeted by the filter pass.
     pub target_coords: Vec<TileCoord>,
 }
@@ -168,7 +168,7 @@ pub struct FilterPipeline {
 }
 
 impl FilterPipeline {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, tile_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Tile Filter Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/tile_filter.wgsl").into()),
@@ -245,7 +245,7 @@ impl FilterPipeline {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: TILE_FORMAT,
+                    format: tile_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -284,7 +284,7 @@ impl FilterPipeline {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: TILE_FORMAT,
+            format: tile_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -301,7 +301,7 @@ impl FilterPipeline {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: TILE_FORMAT,
+                format: tile_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_DST,

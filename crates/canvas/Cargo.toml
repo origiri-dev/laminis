@@ -10,4 +10,5 @@ laminis-brush = { workspace = true }
 anyhow = { workspace = true }
 bytemuck = { workspace = true }
 glam = { workspace = true }
+lz4_flex = { workspace = true }
 wgpu = { workspace = true }

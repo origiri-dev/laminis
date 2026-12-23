@@ -144,6 +144,57 @@ pub fn f16_premul_to_srgb_f32(f16_px: [u16; 4]) -> [f32; 4] {
     [r, g, b, a]
 }
 
+/// Converts a single straight sRGB RGBA8 pixel into premultiplied linear `Rgba8Unorm` bytes.
+#[inline]
+pub fn rgba8_srgb_to_u8_premul(rgba: [u8; 4]) -> [u8; 4] {
+    let a = rgba[3] as f32 / 255.0;
+    if a <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    let r = srgb_to_linear(rgba[0] as f32 / 255.0) * a;
+    let g = srgb_to_linear(rgba[1] as f32 / 255.0) * a;
+    let b = srgb_to_linear(rgba[2] as f32 / 255.0) * a;
+    [
+        (r * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        (g * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        (b * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        rgba[3],
+    ]
+}
+
+/// Converts a single premultiplied linear `Rgba8Unorm` pixel into straight sRGB RGBA8.
+#[inline]
+pub fn u8_premul_to_rgba8_srgb(px: [u8; 4]) -> [u8; 4] {
+    if px[3] == 0 {
+        return [0, 0, 0, 0];
+    }
+    let a = px[3] as f32 / 255.0;
+    let inv_a = 1.0 / a;
+    let r = linear_to_srgb((px[0] as f32 / 255.0 * inv_a).clamp(0.0, 1.0));
+    let g = linear_to_srgb((px[1] as f32 / 255.0 * inv_a).clamp(0.0, 1.0));
+    let b = linear_to_srgb((px[2] as f32 / 255.0 * inv_a).clamp(0.0, 1.0));
+    [
+        (r * 255.0 + 0.5) as u8,
+        (g * 255.0 + 0.5) as u8,
+        (b * 255.0 + 0.5) as u8,
+        px[3],
+    ]
+}
+
+/// Converts a premultiplied linear `Rgba8Unorm` pixel into straight sRGB `[f32; 4]`.
+#[inline]
+pub fn u8_premul_to_srgb_f32(px: [u8; 4]) -> [f32; 4] {
+    if px[3] == 0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let a = px[3] as f32 / 255.0;
+    let inv_a = 1.0 / a;
+    let r = linear_to_srgb((px[0] as f32 / 255.0 * inv_a).clamp(0.0, 1.0));
+    let g = linear_to_srgb((px[1] as f32 / 255.0 * inv_a).clamp(0.0, 1.0));
+    let b = linear_to_srgb((px[2] as f32 / 255.0 * inv_a).clamp(0.0, 1.0));
+    [r, g, b, a]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

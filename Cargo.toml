@@ -23,8 +23,7 @@ laminis-project = { path = "crates/project" }
 laminis-scene = { path = "crates/scene" }
 laminis-tablet = { path = "crates/tablet" }
 laminis-viewport = { path = "crates/viewport" }
-
-#= Crates.io
+# --- Crates.io ---
 anyhow = "1"
 bevy_ecs = "0.19"
 bytemuck = { version = "1.21", features = ["derive"] }
@@ -32,6 +31,7 @@ directories = "6.0"
 glam = { version = "0.33", features = ["serde"] }
 gltf = "1.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+lz4_flex = "0.11"
 octotablet = "0.1"
 raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }

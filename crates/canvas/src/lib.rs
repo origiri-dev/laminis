@@ -41,6 +41,9 @@ pub use layer::{BlendMode, Layer, LayerKind, LayerMetadata};
 pub use scratch::{ScratchBuffer, StrokeBlendMode};
 pub use selection::{SelectionMask, SelectionMode};
 pub use smudge::ColorSmudgeEngine;
-pub use tile::{SparseTileGrid, TILE_FORMAT, TILE_SIZE, TileCoord, TilePool, TileTexture};
+pub use tile::{
+    CanvasColorDepth, CompressedTile, SparseTileGrid, TILE_FORMAT, TILE_SIZE, TileCoord, TilePool,
+    TileSlot, TileTexture,
+};
 pub use transform::CanvasTransform;
 pub use transform_session::{TransformParams, TransformSession};

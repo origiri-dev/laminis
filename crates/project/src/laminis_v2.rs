@@ -15,7 +15,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use laminis_canvas::layer::{BlendMode, Layer};
-use laminis_canvas::{Canvas, CanvasBackground, TileCoord};
+use laminis_canvas::{Canvas, CanvasBackground, CanvasColorDepth, TileCoord};
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -45,6 +45,10 @@ pub struct V2LayerMeta {
     pub tile_coords: Vec<[u32; 2]>,
 }
 
+fn default_color_depth() -> String {
+    CanvasColorDepth::Rgba16Float.tag().to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct V2Manifest {
     pub format_version: u32,
@@ -52,6 +56,8 @@ pub struct V2Manifest {
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
+    #[serde(default = "default_color_depth")]
+    pub color_depth: String,
     pub background: String,
     pub active_layer_idx: usize,
     pub next_layer_id: u32,
@@ -82,8 +88,8 @@ impl LaminisV2Archive {
 
             let mut coord_pairs = Vec::with_capacity(coords.len());
             for coord in coords {
-                if let Some(tile) = layer.tiles.get(coord) {
-                    let raw = canvas.read_tile_raw_f16(device, queue, tile.as_ref());
+                if let Some(slot) = layer.tiles.get_slot(coord) {
+                    let raw = canvas.read_slot_raw(device, queue, slot);
                     tiles.insert((layer.id, coord.tx, coord.ty), raw);
                     coord_pairs.push([coord.tx, coord.ty]);
                 }
@@ -121,6 +127,7 @@ impl LaminisV2Archive {
             width: canvas.width,
             height: canvas.height,
             dpi: canvas.dpi,
+            color_depth: canvas.color_depth.tag().to_string(),
             background: background_to_tag(canvas.background).to_string(),
             active_layer_idx: canvas.active_layer_idx,
             next_layer_id: canvas.next_layer_id,
@@ -144,11 +151,16 @@ impl LaminisV2Archive {
         let manifest_bytes = serde_json::to_vec_pretty(&self.manifest)?;
         zip.write_all(&manifest_bytes)?;
 
-        // 2. Sparse 16-bit tile payloads
+        // 2. Sparse tile payloads
+        let ext = if self.manifest.color_depth == "rgba8" {
+            "u8"
+        } else {
+            "f16"
+        };
         for layer in &self.manifest.layers {
             for &[tx, ty] in &layer.tile_coords {
                 if let Some(raw) = self.tiles.get(&(layer.id, tx, ty)) {
-                    let entry = format!("tiles/layer_{}/tile_{}_{}.f16", layer.id, tx, ty);
+                    let entry = format!("tiles/layer_{}/tile_{}_{}.{}", layer.id, tx, ty, ext);
                     zip.start_file(entry, opts)?;
                     zip.write_all(raw)?;
                 }
@@ -201,9 +213,14 @@ impl LaminisV2Archive {
         }
 
         let mut tiles = HashMap::new();
+        let ext = if manifest.color_depth == "rgba8" {
+            "u8"
+        } else {
+            "f16"
+        };
         for layer in &manifest.layers {
             for &[tx, ty] in &layer.tile_coords {
-                let entry = format!("tiles/layer_{}/tile_{}_{}.f16", layer.id, tx, ty);
+                let entry = format!("tiles/layer_{}/tile_{}_{}.{}", layer.id, tx, ty, ext);
                 if let Ok(mut f) = archive.by_name(&entry) {
                     let mut buf = Vec::new();
                     f.read_to_end(&mut buf)?;
@@ -235,13 +252,15 @@ impl LaminisV2Archive {
         queue: &wgpu::Queue,
     ) {
         let bg = background_from_tag(&self.manifest.background);
-        canvas.reset_document(
+        let depth = CanvasColorDepth::from_tag(&self.manifest.color_depth);
+        canvas.reset_document_with_depth(
             device,
             queue,
             self.manifest.width,
             self.manifest.height,
             self.manifest.dpi,
             bg,
+            depth,
         );
 
         if self.manifest.layers.is_empty() {
@@ -276,7 +295,7 @@ impl LaminisV2Archive {
             }
             for &[tx, ty] in &meta.tile_coords {
                 if let Some(raw) = self.tiles.get(&(meta.id, tx, ty)) {
-                    canvas.write_tile_raw_f16(device, queue, li, TileCoord::new(tx, ty), raw);
+                    canvas.write_tile_raw(device, queue, li, TileCoord::new(tx, ty), raw);
                 }
             }
         }
@@ -383,6 +402,7 @@ mod tests {
                 width: 2048,
                 height: 2048,
                 dpi: 350,
+                color_depth: "rgba16f".into(),
                 background: "checker".into(),
                 active_layer_idx: 1,
                 next_layer_id: 11,

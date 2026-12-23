@@ -12,7 +12,7 @@ use crate::layer::{
     BlendMode, Layer, effective_opacity, effective_visibility, find_clip_base_index,
 };
 use crate::scratch::{ScratchBuffer, StrokeBlendMode};
-use crate::tile::{TILE_FORMAT, TILE_SIZE, TileCoord, TileTexture};
+use crate::tile::{TILE_SIZE, TileCoord, TileSlot, TileTexture};
 use crate::transform::CanvasTransform;
 
 const UNIFORM_STRIDE: usize = 256;
@@ -81,6 +81,7 @@ struct TileBlendUniforms {
     blend_mode: u32,
     scratch_mode: u32,
     flags: u32,
+    solid_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -198,7 +199,11 @@ pub struct CompositePipeline {
 }
 
 impl CompositePipeline {
-    pub fn new(device: &wgpu::Device, display_format: wgpu::TextureFormat) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        tile_format: wgpu::TextureFormat,
+        display_format: wgpu::TextureFormat,
+    ) -> Self {
         let sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Canvas Linear Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -226,13 +231,13 @@ impl CompositePipeline {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: TILE_FORMAT,
+            format: tile_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let empty_tile_view = empty_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let ping_tile = TileTexture::new(device);
-        let clip_base_tile = TileTexture::new(device);
+        let ping_tile = TileTexture::new(device, tile_format);
+        let clip_base_tile = TileTexture::new(device, tile_format);
 
         // --- 1. Tile Blend Pipeline ---
         let blend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -321,7 +326,7 @@ impl CompositePipeline {
                 module: &blend_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: TILE_FORMAT,
+                    format: tile_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -430,7 +435,7 @@ impl CompositePipeline {
                     module: &commit_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: TILE_FORMAT,
+                        format: tile_format,
                         blend: Some(blend),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -912,6 +917,7 @@ impl CompositePipeline {
             blend_mode: blend_mode.to_u32(),
             scratch_mode: 0,
             flags: if clip_to_dst { 1 } else { 0 },
+            solid_color: [0.0; 4],
         };
         let mut staging = [0u8; UNIFORM_STRIDE];
         let bytes = bytemuck::bytes_of(&uniforms);
@@ -1063,11 +1069,11 @@ impl CompositePipeline {
                 if !eff_vis[li] {
                     continue;
                 }
-                let layer_tile = layer.tiles.get(coord);
+                let layer_slot = layer.tiles.get_slot(coord);
                 let is_active = li == active_layer_idx;
                 let scratch_tile = if is_active { scratch.tiles.get(coord) } else { None };
 
-                let has_pixels = layer_tile.is_some() || scratch_tile.is_some();
+                let has_pixels = layer_slot.is_some() || scratch_tile.is_some();
                 if is_clip_base_target[li] {
                     active_clip_base_has_pixels[li] = has_pixels;
                 }
@@ -1095,7 +1101,11 @@ impl CompositePipeline {
                     None => 0u32,
                 };
 
-                let src_view = layer_tile.map_or(&self.empty_tile_view, |t| &t.view);
+                let (src_view, solid_flag, solid_color) = match layer_slot {
+                    Some(TileSlot::Gpu(t)) => (&t.view, 0u32, [0.0; 4]),
+                    Some(TileSlot::Solid(c)) => (&self.empty_tile_view, 2u32, *c),
+                    _ => (&self.empty_tile_view, 0u32, [0.0; 4]),
+                };
                 let scratch_view = scratch_tile.map_or(&self.empty_tile_view, |t| &t.view);
 
                 // If clipped layers above depend on this base layer, capture its effective alpha into `clip_base_tile`
@@ -1110,7 +1120,8 @@ impl CompositePipeline {
                             opacity: eff_op[li],
                             blend_mode: 0,
                             scratch_mode,
-                            flags: 0,
+                            flags: solid_flag,
+                            solid_color,
                         },
                     });
                 }
@@ -1125,7 +1136,8 @@ impl CompositePipeline {
                         opacity: eff_op[li],
                         blend_mode: layer.blend_mode.to_u32(),
                         scratch_mode,
-                        flags: if use_clip_mask { 1 } else { 0 },
+                        flags: (if use_clip_mask { 1 } else { 0 }) | solid_flag,
+                        solid_color,
                     },
                 });
                 main_counts[tile_idx] += 1;

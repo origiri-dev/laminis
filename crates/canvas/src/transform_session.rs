@@ -1,11 +1,9 @@
 //! Interactive Layer / Selection Transform Session (`Ctrl+T`) with bilinear
 //! resampling preview and CoW Undo snapshot preservation.
 
-use std::sync::Arc;
-
 use glam::Vec2;
 
-use crate::tile::{TileCoord, TileTexture};
+use crate::tile::{TileCoord, TileSlot};
 
 /// Affine transform parameters around the captured region's center pivot.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,7 +32,7 @@ pub struct TransformSession {
     pub layer_index: usize,
     pub layer_id: u32,
     /// Full pre-transform CoW tile snapshot for O(1) cancel or undo push on commit.
-    pub original_tiles: Vec<(TileCoord, Option<Arc<TileTexture>>)>,
+    pub original_tiles: Vec<(TileCoord, Option<TileSlot>)>,
     /// Background layer pixels (with the transformed selection region lifted/cleared).
     pub base_rgba: Vec<u8>,
     /// Tight cropped cutout RGBA8 pixels being transformed.

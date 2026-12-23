@@ -7,7 +7,7 @@ use std::mem::size_of;
 use bytemuck::{Pod, Zeroable};
 use laminis_brush::{DabInstance, GRAIN_TEX_SIZE, GrayscaleTexture, TIP_TEX_SIZE};
 
-use crate::tile::{TILE_FORMAT, TILE_SIZE, TileCoord, TileTexture};
+use crate::tile::{TILE_SIZE, TileCoord, TileTexture};
 
 /// Uniform block stride satisfying WebGPU/wgpu `min_uniform_buffer_offset_alignment` (256 bytes).
 const UNIFORM_STRIDE: usize = 256;
@@ -42,7 +42,7 @@ pub struct DabPipeline {
 }
 
 impl DabPipeline {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, tile_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Tile Dab Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/dab.wgsl").into()),
@@ -242,7 +242,7 @@ impl DabPipeline {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: TILE_FORMAT,
+                    format: tile_format,
                     blend: Some(premul_over),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],

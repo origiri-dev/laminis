@@ -24,7 +24,8 @@ use crate::scratch::{ScratchBuffer, StrokeBlendMode};
 use crate::selection::{SelectionMask, SelectionMode};
 use crate::smudge::ColorSmudgeEngine;
 use crate::tile::{
-    SparseTileGrid, TILE_BYTES_PER_ROW, TILE_FORMAT, TILE_SIZE, TileCoord, TilePool, TileTexture,
+    CanvasColorDepth, SparseTileGrid, TILE_SIZE, TileCoord, TilePool, TileSlot, TileTexture,
+    compress_raw_tile, decompress_tile_raw,
     tiles_for_rect,
 };
 use crate::transform::CanvasTransform;
@@ -39,7 +40,9 @@ pub struct Canvas {
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
+    pub color_depth: CanvasColorDepth,
     pub format: wgpu::TextureFormat,
+    display_format: wgpu::TextureFormat,
     pub layers: Vec<Layer>,
     pub active_layer_idx: usize,
     pub next_layer_id: u32,
@@ -73,12 +76,29 @@ impl Canvas {
         height: u32,
         display_format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_with_depth(
+            device,
+            width,
+            height,
+            display_format,
+            CanvasColorDepth::Rgba16Float,
+        )
+    }
+
+    pub fn new_with_depth(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        display_format: wgpu::TextureFormat,
+        color_depth: CanvasColorDepth,
+    ) -> Self {
+        let tile_format = color_depth.wgpu_format();
         let base_layer = Layer::new(1, "Layer 1".into());
-        let tile_pool = TilePool::new(64);
+        let tile_pool = TilePool::new(64, tile_format);
         let history = HistoryManager::new(64);
-        let dab_pipeline = DabPipeline::new(device);
-        let composite_pipeline = CompositePipeline::new(device, display_format);
-        let filter_pipeline = FilterPipeline::new(device);
+        let dab_pipeline = DabPipeline::new(device, tile_format);
+        let composite_pipeline = CompositePipeline::new(device, tile_format, display_format);
+        let filter_pipeline = FilterPipeline::new(device, tile_format);
         let transform = CanvasTransform::new(
             Vec2::new(width as f32, height as f32),
             Vec2::new(960.0, 640.0),
@@ -89,7 +109,9 @@ impl Canvas {
             width,
             height,
             dpi: 350,
-            format: TILE_FORMAT,
+            color_depth,
+            format: tile_format,
+            display_format,
             layers: vec![base_layer],
             active_layer_idx: 0,
             next_layer_id: 2,
@@ -340,6 +362,8 @@ impl Canvas {
         if self.layers[index].is_folder() || self.layers[index - 1].is_folder() {
             return false;
         }
+        self.hydrate_layer(index, device, queue);
+        self.hydrate_layer(index - 1, device, queue);
         if is_effectively_locked(&self.layers, index - 1) {
             return false;
         }
@@ -630,6 +654,7 @@ impl Canvas {
         if dabs.is_empty() || !self.can_paint_active_layer() {
             return;
         }
+        self.hydrate_layer(self.active_layer_idx, device, queue);
 
         let expanded_storage;
         let effective_dabs: &[DabInstance] = if self.guides.symmetry.is_active() {
@@ -818,6 +843,152 @@ impl Canvas {
         self.tile_pool.shrink_to(0);
     }
 
+    /// Ensures every [`TileSlot::Compressed`] on `layer_idx` is decompressed into a GPU tile.
+    pub fn hydrate_layer(
+        &mut self,
+        layer_idx: usize,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return;
+        };
+        let to_hydrate: Vec<(TileCoord, Arc<crate::tile::CompressedTile>)> = layer
+            .tiles
+            .iter_slots()
+            .filter_map(|(c, s)| match s {
+                TileSlot::Compressed(comp) => Some((c, comp.clone())),
+                _ => None,
+            })
+            .collect();
+        if to_hydrate.is_empty() {
+            return;
+        }
+        let bytes_per_row = self.color_depth.bytes_per_row();
+        for (coord, comp) in to_hydrate {
+            if let Some(raw) = decompress_tile_raw(&comp) {
+                let tile = self.tile_pool.acquire_uninitialized(device);
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tile.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &raw,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(TILE_SIZE),
+                    },
+                    wgpu::Extent3d {
+                        width: TILE_SIZE,
+                        height: TILE_SIZE,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                if let Some(old) = layer.tiles.insert_slot(coord, TileSlot::Gpu(Arc::new(tile))) {
+                    self.tile_pool.release_slot(old);
+                }
+            }
+        }
+    }
+
+    /// Hydrates all currently visible layers so compositing never encounters compressed tiles.
+    pub fn hydrate_visible_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        for i in 0..self.layers.len() {
+            if effective_visibility(&self.layers, i) {
+                self.hydrate_layer(i, device, queue);
+            }
+        }
+    }
+
+    /// Offloads all GPU tiles on `layer_idx` into `Empty`, `Solid`, or LZ4 `Compressed` CPU slots.
+    pub fn offload_layer(
+        &mut self,
+        layer_idx: usize,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        if layer_idx >= self.layers.len() {
+            return;
+        }
+        let gpu_coords: Vec<(TileCoord, Arc<TileTexture>)> = self.layers[layer_idx]
+            .tiles
+            .iter()
+            .map(|(c, t)| (c, t.clone()))
+            .collect();
+        for (coord, tile) in gpu_coords {
+            let raw = self.read_tile_raw(device, queue, tile.as_ref());
+            let replacement = compress_raw_tile(self.color_depth, &raw);
+            let old = match replacement {
+                Some(slot) => self.layers[layer_idx].tiles.insert_slot(coord, slot),
+                None => self.layers[layer_idx].tiles.remove_slot(coord),
+            };
+            self.tile_pool.release_slot_opt(old);
+        }
+    }
+
+    /// Offloads every layer and shrinks the tile pool (for background document tabs).
+    pub fn offload_all_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        for i in 0..self.layers.len() {
+            self.offload_layer(i, device, queue);
+        }
+        self.composite_tiles.clear_into_pool(&mut self.tile_pool);
+        self.history.offload_old_with(0, &mut self.tile_pool, |tex| {
+            let raw = Self::read_tile_raw_with_depth(self.color_depth, device, queue, tex);
+            compress_raw_tile(self.color_depth, &raw)
+        });
+        self.tile_pool.shrink_to(0);
+    }
+
+    /// Prunes empty/solid GPU tiles on `layer_idx` without compressing non-uniform tiles.
+    pub fn prune_layer_tiles(
+        &mut self,
+        layer_idx: usize,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        if layer_idx >= self.layers.len() {
+            return;
+        }
+        let gpu_coords: Vec<(TileCoord, Arc<TileTexture>)> = self.layers[layer_idx]
+            .tiles
+            .iter()
+            .map(|(c, t)| (c, t.clone()))
+            .collect();
+        for (coord, tile) in gpu_coords {
+            let raw = self.read_tile_raw(device, queue, tile.as_ref());
+            match compress_raw_tile(self.color_depth, &raw) {
+                None => {
+                    let old = self.layers[layer_idx].tiles.remove_slot(coord);
+                    self.tile_pool.release_slot_opt(old);
+                }
+                Some(TileSlot::Solid(c)) => {
+                    let old = self.layers[layer_idx].tiles.insert_slot(coord, TileSlot::Solid(c));
+                    self.tile_pool.release_slot_opt(old);
+                }
+                Some(TileSlot::Compressed(_)) | Some(TileSlot::Gpu(_)) => {}
+            }
+        }
+    }
+
+    /// Offloads hidden layers and older undo history to LZ4-compressed CPU memory,
+    /// then trims the idle GPU tile pool.
+    pub fn optimize_memory(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        for i in 0..self.layers.len() {
+            if !effective_visibility(&self.layers, i) {
+                self.offload_layer(i, device, queue);
+            }
+        }
+        let depth = self.color_depth;
+        self.history.offload_old_with(128, &mut self.tile_pool, |tex| {
+            let raw = Self::read_tile_raw_with_depth(depth, device, queue, tex);
+            compress_raw_tile(depth, &raw)
+        });
+        self.tile_pool.shrink_to(16);
+    }
+
     /// Checks whether any visible layer or active scratch has data at `coord`.
     fn tile_has_content(&self, coord: TileCoord) -> bool {
         for (i, layer) in self.layers.iter().enumerate() {
@@ -889,6 +1060,7 @@ impl Canvas {
         encoder: &mut wgpu::CommandEncoder,
         display_view: &wgpu::TextureView,
     ) {
+        self.hydrate_visible_layers(device, queue);
         let (min_pt, max_pt) = self.transform.visible_canvas_bounds();
         let visible_coords =
             tiles_for_rect(min_pt.x, min_pt.y, max_pt.x, max_pt.y, self.width, self.height);
@@ -1119,37 +1291,71 @@ impl Canvas {
         ]
     }
 
-    /// Reads one `256 × 256` `Rgba16Float` GPU tile back to CPU as `Vec<[u16; 4]>`.
+    /// Reads one `256 × 256` GPU tile back to CPU as `Vec<[u16; 4]>` (converting `Rgba8` -> `f16` if needed).
     fn read_tile_f16(
+        &self,
         tile: &TileTexture,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Vec<[u16; 4]> {
-        let total_bytes = (TILE_BYTES_PER_ROW * TILE_SIZE) as u64;
-        let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Tile Readback Buffer"),
-            size: total_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let raw = self.read_tile_raw(device, queue, tile);
+        let mut pixels = vec![[0u16; 4]; (TILE_SIZE * TILE_SIZE) as usize];
+        match self.color_depth {
+            CanvasColorDepth::Rgba16Float => {
+                let u16_slice: &[u16] = bytemuck::cast_slice(&raw);
+                for (dst, chunk) in pixels.iter_mut().zip(u16_slice.chunks_exact(4)) {
+                    *dst = [chunk[0], chunk[1], chunk[2], chunk[3]];
+                }
+            }
+            CanvasColorDepth::Rgba8 => {
+                for (dst, chunk) in pixels.iter_mut().zip(raw.chunks_exact(4)) {
+                    *dst = [
+                        f32_to_f16(chunk[0] as f32 / 255.0),
+                        f32_to_f16(chunk[1] as f32 / 255.0),
+                        f32_to_f16(chunk[2] as f32 / 255.0),
+                        f32_to_f16(chunk[3] as f32 / 255.0),
+                    ];
+                }
+            }
+        }
+        pixels
+    }
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Tile Readback Encoder"),
-        });
-        encoder.copy_texture_to_buffer(
+    /// Uploads `Vec<[u16; 4]>` linear premultiplied pixels into `tile`, converting to `Rgba8` when needed.
+    fn write_tile_from_f16(
+        &self,
+        queue: &wgpu::Queue,
+        tile: &TileTexture,
+        pixels: &[[u16; 4]],
+    ) {
+        let bytes_per_row = self.color_depth.bytes_per_row();
+        let u8_buf;
+        let payload: &[u8] = match self.color_depth {
+            CanvasColorDepth::Rgba16Float => bytemuck::cast_slice(pixels),
+            CanvasColorDepth::Rgba8 => {
+                let mut tmp = Vec::with_capacity(pixels.len() * 4);
+                for px in pixels {
+                    tmp.push((f16_to_f32(px[0]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                    tmp.push((f16_to_f32(px[1]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                    tmp.push((f16_to_f32(px[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                    tmp.push((f16_to_f32(px[3]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                }
+                u8_buf = tmp;
+                &u8_buf
+            }
+        };
+        queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &tile.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging_buf,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(TILE_BYTES_PER_ROW),
-                    rows_per_image: Some(TILE_SIZE),
-                },
+            payload,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(TILE_SIZE),
             },
             wgpu::Extent3d {
                 width: TILE_SIZE,
@@ -1157,27 +1363,6 @@ impl Canvas {
                 depth_or_array_layers: 1,
             },
         );
-        queue.submit(Some(encoder.finish()));
-
-        let slice = staging_buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        device.poll(wgpu::PollType::wait_indefinitely()).ok();
-
-        let mut pixels = vec![[0u16; 4]; (TILE_SIZE * TILE_SIZE) as usize];
-        if let Ok(Ok(())) = rx.recv() {
-            if let Ok(view) = slice.get_mapped_range() {
-                let u16_slice: &[u16] = bytemuck::cast_slice(&view);
-                for (dst, chunk) in pixels.iter_mut().zip(u16_slice.chunks_exact(4)) {
-                    *dst = [chunk[0], chunk[1], chunk[2], chunk[3]];
-                }
-                drop(view);
-                staging_buf.unmap();
-            }
-        }
-        pixels
     }
 
     /// Exports the flattened composite canvas as sRGB RGBA8 pixels (with canvas background applied).
@@ -1186,6 +1371,7 @@ impl Canvas {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Vec<u8> {
+        self.hydrate_visible_layers(device, queue);
         // Ensure every occupied dirty tile is composited
         let mut all_dirty: Vec<TileCoord> = self.dirty_tiles.iter().copied().collect();
         for layer in &self.layers {
@@ -1228,7 +1414,7 @@ impl Canvas {
             let Some(tile) = self.composite_tiles.get(coord) else {
                 continue;
             };
-            let tile_f16 = Self::read_tile_f16(tile.as_ref(), device, queue);
+            let tile_f16 = self.read_tile_f16(tile.as_ref(), device, queue);
             let (ox, oy) = coord.pixel_origin();
             let copy_w = (self.width.saturating_sub(ox)).min(TILE_SIZE);
             let copy_h = (self.height.saturating_sub(oy)).min(TILE_SIZE);
@@ -1277,7 +1463,7 @@ impl Canvas {
         };
 
         for (coord, tile) in layer.tiles.iter() {
-            let tile_f16 = Self::read_tile_f16(tile.as_ref(), device, queue);
+            let tile_f16 = self.read_tile_f16(tile.as_ref(), device, queue);
             let (ox, oy) = coord.pixel_origin();
             let copy_w = (self.width.saturating_sub(ox)).min(TILE_SIZE);
             let copy_h = (self.height.saturating_sub(oy)).min(TILE_SIZE);
@@ -1354,25 +1540,7 @@ impl Canvas {
 
                 if non_empty {
                     let tile = self.tile_pool.acquire_uninitialized(device);
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &tile.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        bytemuck::cast_slice(&tile_buf),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(TILE_BYTES_PER_ROW),
-                            rows_per_image: Some(TILE_SIZE),
-                        },
-                        wgpu::Extent3d {
-                            width: TILE_SIZE,
-                            height: TILE_SIZE,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+                    self.write_tile_from_f16(queue, &tile, bytemuck::cast_slice(&tile_buf));
                     self.layers[layer_idx].tiles.insert(coord, Arc::new(tile));
                     self.dirty_tiles.insert(coord);
                 }
@@ -1726,25 +1894,7 @@ impl Canvas {
             }
             if non_empty {
                 let tile = self.tile_pool.acquire_uninitialized(device);
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tile.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    bytemuck::cast_slice(&tile_buf),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(TILE_BYTES_PER_ROW),
-                        rows_per_image: Some(TILE_SIZE),
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE,
-                        height: TILE_SIZE,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                self.write_tile_from_f16(queue, &tile, bytemuck::cast_slice(&tile_buf));
                 if let Some(old) = self.layers[idx].tiles.insert(coord, Arc::new(tile)) {
                     self.tile_pool.release(old);
                 }
@@ -1774,6 +1924,7 @@ impl Canvas {
         if self.layers[idx].tiles.is_empty() {
             return false;
         }
+        self.hydrate_layer(idx, device, queue);
 
         let full_rgba = self.read_layer_pixels(idx, device, queue);
         let w = self.width;
@@ -1892,7 +2043,7 @@ impl Canvas {
         if let Some(layer) = self.layers.get_mut(session.layer_index) {
             let discarded = layer.tiles.swap_tiles(session.original_tiles);
             for (_, tile) in discarded {
-                self.tile_pool.release_opt(tile);
+                self.tile_pool.release_slot_opt(tile);
             }
         }
         self.mark_all_occupied_dirty();
@@ -1928,6 +2079,7 @@ impl Canvas {
         if self.layers[idx].tiles.is_empty() {
             return false;
         }
+        self.hydrate_layer(idx, device, queue);
 
         let occupied: Vec<TileCoord> = self.layers[idx].tiles.coords().collect();
         let target_coords =
@@ -2019,7 +2171,7 @@ impl Canvas {
         if let Some(layer) = self.layers.get_mut(session.layer_index) {
             let discarded = layer.tiles.swap_tiles(session.original_snapshot);
             for (_, tile) in discarded {
-                self.tile_pool.release_opt(tile);
+                self.tile_pool.release_slot_opt(tile);
             }
         }
         self.dirty_tiles.extend(session.target_coords);
@@ -2185,7 +2337,7 @@ impl Canvas {
             let copy_h = self.height.saturating_sub(oy).min(TILE_SIZE);
 
             let mut tile_px = if let Some(existing) = self.layers[idx].tiles.get(coord) {
-                Self::read_tile_f16(existing.as_ref(), device, queue)
+                self.read_tile_f16(existing.as_ref(), device, queue)
             } else {
                 vec![[0u16; 4]; (TILE_SIZE * TILE_SIZE) as usize]
             };
@@ -2265,25 +2417,7 @@ impl Canvas {
 
             if modified {
                 let new_tile = self.tile_pool.acquire_uninitialized(device);
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &new_tile.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    bytemuck::cast_slice(&tile_px),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(TILE_BYTES_PER_ROW),
-                        rows_per_image: Some(TILE_SIZE),
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE,
-                        height: TILE_SIZE,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                self.write_tile_from_f16(queue, &new_tile, &tile_px);
                 if let Some(old) = self.layers[idx].tiles.insert(coord, Arc::new(new_tile)) {
                     self.tile_pool.release(old);
                 }
@@ -2338,23 +2472,112 @@ impl Canvas {
         self.transform.fit_to_viewport();
     }
 
-    /// Reads raw `Rgba16Float` bytes (`256 × 256 × 8 = 524,288` bytes) from one GPU tile
-    /// for lossless `.laminis` v2 archival.
-    pub fn read_tile_raw_f16(
+    /// Resets the canvas to a fresh blank document with an explicit [`CanvasColorDepth`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_document_with_depth(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        background: CanvasBackground,
+        color_depth: CanvasColorDepth,
+    ) {
+        if self.color_depth != color_depth {
+            self.history.clear(&mut self.tile_pool);
+            self.scratch.clear(&mut self.tile_pool);
+            self.composite_tiles.clear_into_pool(&mut self.tile_pool);
+            for mut l in self.layers.drain(..) {
+                l.clear(&mut self.tile_pool);
+            }
+            self.tile_pool.shrink_to(0);
+
+            let tile_format = color_depth.wgpu_format();
+            self.color_depth = color_depth;
+            self.format = tile_format;
+            self.tile_pool = TilePool::new(64, tile_format);
+            self.dab_pipeline = DabPipeline::new(device, tile_format);
+            self.composite_pipeline =
+                CompositePipeline::new(device, tile_format, self.display_format);
+            self.filter_pipeline = FilterPipeline::new(device, tile_format);
+        }
+        self.reset_document(device, queue, width, height, dpi, background);
+    }
+
+    /// Reads raw tile bytes (`256 × 256 × bpp`) from one GPU tile for `.laminis` v2 archival.
+    pub fn read_tile_raw(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         tile: &TileTexture,
     ) -> Vec<u8> {
-        let byte_size = (TILE_BYTES_PER_ROW * TILE_SIZE) as u64;
+        Self::read_tile_raw_with_depth(self.color_depth, device, queue, tile)
+    }
+
+    /// Reads raw tile bytes from any [`TileSlot`] (GPU, Solid, or Compressed) without forcing a GPU upload.
+    pub fn read_slot_raw(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: &TileSlot,
+    ) -> Vec<u8> {
+        match slot {
+            TileSlot::Gpu(t) => self.read_tile_raw(device, queue, t.as_ref()),
+            TileSlot::Compressed(comp) => {
+                decompress_tile_raw(comp).unwrap_or_else(|| vec![0u8; self.color_depth.tile_byte_size()])
+            }
+            TileSlot::Solid(color) => {
+                let n = (TILE_SIZE * TILE_SIZE) as usize;
+                match self.color_depth {
+                    CanvasColorDepth::Rgba8 => {
+                        let px = [
+                            (color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                            (color[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                        ];
+                        let mut out = Vec::with_capacity(n * 4);
+                        for _ in 0..n {
+                            out.extend_from_slice(&px);
+                        }
+                        out
+                    }
+                    CanvasColorDepth::Rgba16Float => {
+                        let px = [
+                            f32_to_f16(color[0]),
+                            f32_to_f16(color[1]),
+                            f32_to_f16(color[2]),
+                            f32_to_f16(color[3]),
+                        ];
+                        let raw_px: &[u8] = bytemuck::bytes_of(&px);
+                        let mut out = Vec::with_capacity(n * 8);
+                        for _ in 0..n {
+                            out.extend_from_slice(raw_px);
+                        }
+                        out
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_tile_raw_with_depth(
+        color_depth: CanvasColorDepth,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile: &TileTexture,
+    ) -> Vec<u8> {
+        let bytes_per_row = color_depth.bytes_per_row();
+        let byte_size = (bytes_per_row * TILE_SIZE) as u64;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Tile F16 Readback Buffer"),
+            label: Some("Tile Raw Readback Buffer"),
             size: byte_size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Tile F16 Readback Encoder"),
+            label: Some("Tile Raw Readback Encoder"),
         });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -2367,7 +2590,7 @@ impl Canvas {
                 buffer: &staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(TILE_BYTES_PER_ROW),
+                    bytes_per_row: Some(bytes_per_row),
                     rows_per_image: Some(TILE_SIZE),
                 },
             },
@@ -2396,8 +2619,18 @@ impl Canvas {
         out
     }
 
-    /// Uploads raw `Rgba16Float` tile bytes (`524,288` bytes) directly into `layer_idx` at `coord`.
-    pub fn write_tile_raw_f16(
+    /// Reads raw `Rgba16Float` bytes from one GPU tile (alias for [`Self::read_tile_raw`]).
+    pub fn read_tile_raw_f16(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile: &TileTexture,
+    ) -> Vec<u8> {
+        self.read_tile_raw(device, queue, tile)
+    }
+
+    /// Uploads raw tile bytes (`256 × 256 × bpp`) directly into `layer_idx` at `coord`.
+    pub fn write_tile_raw(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2405,7 +2638,8 @@ impl Canvas {
         coord: TileCoord,
         raw_bytes: &[u8],
     ) {
-        let expected = (TILE_BYTES_PER_ROW * TILE_SIZE) as usize;
+        let bytes_per_row = self.color_depth.bytes_per_row();
+        let expected = self.color_depth.tile_byte_size();
         if layer_idx >= self.layers.len() || raw_bytes.len() != expected {
             return;
         }
@@ -2420,7 +2654,7 @@ impl Canvas {
             raw_bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(TILE_BYTES_PER_ROW),
+                bytes_per_row: Some(bytes_per_row),
                 rows_per_image: Some(TILE_SIZE),
             },
             wgpu::Extent3d {
@@ -2433,6 +2667,18 @@ impl Canvas {
             self.tile_pool.release(old);
         }
         self.dirty_tiles.insert(coord);
+    }
+
+    /// Uploads raw `Rgba16Float` tile bytes directly into `layer_idx` at `coord` (alias for [`Self::write_tile_raw`]).
+    pub fn write_tile_raw_f16(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+        coord: TileCoord,
+        raw_bytes: &[u8],
+    ) {
+        self.write_tile_raw(device, queue, layer_idx, coord, raw_bytes);
     }
 
     /// Imports an RGBA8 image into a brand-new raster layer centered on the canvas.
