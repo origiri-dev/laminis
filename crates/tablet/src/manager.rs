@@ -286,6 +286,8 @@ impl TabletManager {
                     if st.tool_id == tool_id {
                         st.in_proximity = false;
                         st.is_down = false;
+                        st.barrel1_pressed = false;
+                        st.barrel2_pressed = false;
                     }
                 }
             }
@@ -337,18 +339,11 @@ fn convert_tool_type(tool_type: Option<octotablet::tool::Type>) -> StylusToolKin
     }
 }
 
-fn convert_button_id(button_id: octotablet::tool::ButtonID) -> StylusButton {
-    // octotablet ButtonID formats like ButtonID(0), etc.
-    let debug_str = format!("{button_id:?}");
-    if debug_str.contains('0') {
-        StylusButton::Barrel1
-    } else if debug_str.contains('1') {
-        StylusButton::Barrel2
-    } else if debug_str.contains('2') {
-        StylusButton::Barrel3
-    } else {
-        StylusButton::Other(0)
-    }
+fn convert_button_id(_button_id: octotablet::tool::ButtonID) -> StylusButton {
+    // `octotablet` 0.1.0 hashes `ButtonID` in its `Debug` impl and emits
+    // `pressed: true` even on `StylusButtonUp` on Windows Ink, so we cannot
+    // reliably distinguish barrel buttons from tip contact yet.
+    StylusButton::Other(0)
 }
 
 #[cfg(test)]
