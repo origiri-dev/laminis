@@ -45,7 +45,6 @@ impl GridSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SymmetryMode {
     #[default]
-    Off,
     Vertical,
     Horizontal,
     Quadrant,
@@ -53,9 +52,10 @@ pub enum SymmetryMode {
 }
 
 impl SymmetryMode {
+    pub const ALL: [Self; 4] = [Self::Vertical, Self::Horizontal, Self::Quadrant, Self::Radial];
+
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Off => "off",
             Self::Vertical => "vertical",
             Self::Horizontal => "horizontal",
             Self::Quadrant => "quadrant",
@@ -63,50 +63,40 @@ impl SymmetryMode {
         }
     }
 
-    pub fn from_str_id(s: &str) -> Self {
-        match s {
-            "vertical" => Self::Vertical,
-            "horizontal" => Self::Horizontal,
-            "quadrant" => Self::Quadrant,
-            "radial" => Self::Radial,
-            _ => Self::Off,
-        }
+    pub fn from_str_id(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == s)
     }
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Off => "Off",
             Self::Vertical => "Vertical",
             Self::Horizontal => "Horizontal",
             Self::Quadrant => "4-Way",
             Self::Radial => "Radial",
         }
     }
+}
 
-    pub fn next(&self) -> Self {
-        match self {
-            Self::Off => Self::Vertical,
-            Self::Vertical => Self::Horizontal,
-            Self::Horizontal => Self::Quadrant,
-            Self::Quadrant => Self::Radial,
-            Self::Radial => Self::Off,
-        }
-    }
-
-    pub fn gpu_id(&self) -> u32 {
-        match self {
-            Self::Off => 0,
-            Self::Vertical => 1,
-            Self::Horizontal => 2,
-            Self::Quadrant => 3,
-            Self::Radial => 4,
-        }
+/// The ruler after this one when stepping through a ruler's modes: from off to
+/// the first mode, through them all, and off again. Off, it keeps the mode.
+fn step<M: Copy + PartialEq>(enabled: &mut bool, mode: &mut M, all: &[M]) {
+    let next = if *enabled {
+        let at = all.iter().position(|m| m == mode).map_or(0, |at| at + 1);
+        all.get(at)
+    } else {
+        all.first()
+    };
+    *enabled = next.is_some();
+    if let Some(next) = next {
+        *mode = *next;
     }
 }
 
 /// Live Symmetry Ruler state (replicates brush dabs and shapes across mirror/radial axes).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SymmetryRuler {
+    pub enabled: bool,
+    /// Kept while it is off.
     pub mode: SymmetryMode,
     /// Normalized axis origin `(0..1, 0..1)` relative to canvas dimensions.
     pub center: Vec2,
@@ -117,7 +107,8 @@ pub struct SymmetryRuler {
 impl Default for SymmetryRuler {
     fn default() -> Self {
         Self {
-            mode: SymmetryMode::Off,
+            enabled: false,
+            mode: SymmetryMode::default(),
             center: Vec2::new(0.5, 0.5),
             radial_count: 6,
         }
@@ -126,7 +117,28 @@ impl Default for SymmetryRuler {
 
 impl SymmetryRuler {
     pub fn is_active(&self) -> bool {
-        self.mode != SymmetryMode::Off
+        self.enabled
+    }
+
+    /// Steps from off through every mode and back to off.
+    pub fn cycle(&mut self) {
+        step(&mut self.enabled, &mut self.mode, &SymmetryMode::ALL);
+    }
+
+    pub fn label(&self) -> &'static str {
+        if self.enabled { self.mode.label() } else { "Off" }
+    }
+
+    pub fn gpu_id(&self) -> u32 {
+        if !self.enabled {
+            return 0;
+        }
+        match self.mode {
+            SymmetryMode::Vertical => 1,
+            SymmetryMode::Horizontal => 2,
+            SymmetryMode::Quadrant => 3,
+            SymmetryMode::Radial => 4,
+        }
     }
 
     pub fn center_px(&self, canvas_w: f32, canvas_h: f32) -> Vec2 {
@@ -140,12 +152,11 @@ impl SymmetryRuler {
         canvas_w: f32,
         canvas_h: f32,
     ) -> Vec<DabInstance> {
-        if self.mode == SymmetryMode::Off || dabs.is_empty() {
+        if !self.enabled || dabs.is_empty() {
             return dabs.to_vec();
         }
         let c = self.center_px(canvas_w, canvas_h);
         match self.mode {
-            SymmetryMode::Off => dabs.to_vec(),
             SymmetryMode::Vertical => {
                 let mut out = Vec::with_capacity(dabs.len() * 2);
                 for &d in dabs {
@@ -221,12 +232,11 @@ impl SymmetryRuler {
     /// Maps a point `p` back to all symmetric source coordinates (inverse transforms)
     /// so filled shapes can evaluate exact SDF coverage across every symmetry copy.
     pub fn inverse_points(&self, pt: Vec2, canvas_w: f32, canvas_h: f32) -> Vec<Vec2> {
-        if self.mode == SymmetryMode::Off {
+        if !self.enabled {
             return vec![pt];
         }
         let c = self.center_px(canvas_w, canvas_h);
         match self.mode {
-            SymmetryMode::Off => vec![pt],
             SymmetryMode::Vertical => vec![pt, Vec2::new(2.0 * c.x - pt.x, pt.y)],
             SymmetryMode::Horizontal => vec![pt, Vec2::new(pt.x, 2.0 * c.y - pt.y)],
             SymmetryMode::Quadrant => vec![
@@ -257,49 +267,28 @@ impl SymmetryRuler {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PerspectiveMode {
     #[default]
-    Off,
     OnePoint,
     TwoPoint,
 }
 
 impl PerspectiveMode {
+    pub const ALL: [Self; 2] = [Self::OnePoint, Self::TwoPoint];
+
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Off => "off",
             Self::OnePoint => "one_point",
             Self::TwoPoint => "two_point",
         }
     }
 
-    pub fn from_str_id(s: &str) -> Self {
-        match s {
-            "one_point" => Self::OnePoint,
-            "two_point" => Self::TwoPoint,
-            _ => Self::Off,
-        }
+    pub fn from_str_id(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == s)
     }
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Off => "Off",
             Self::OnePoint => "1-Point",
             Self::TwoPoint => "2-Point",
-        }
-    }
-
-    pub fn next(&self) -> Self {
-        match self {
-            Self::Off => Self::OnePoint,
-            Self::OnePoint => Self::TwoPoint,
-            Self::TwoPoint => Self::Off,
-        }
-    }
-
-    pub fn gpu_id(&self) -> u32 {
-        match self {
-            Self::Off => 0,
-            Self::OnePoint => 1,
-            Self::TwoPoint => 2,
         }
     }
 }
@@ -307,6 +296,8 @@ impl PerspectiveMode {
 /// Perspective ruler with horizon, vanishing points, and magnetic stroke snapping.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PerspectiveRuler {
+    pub enabled: bool,
+    /// Kept while it is off.
     pub mode: PerspectiveMode,
     /// Normalized horizon Y coordinate (`0..1`), default `0.45`.
     pub horizon_y: f32,
@@ -323,7 +314,8 @@ pub struct PerspectiveRuler {
 impl Default for PerspectiveRuler {
     fn default() -> Self {
         Self {
-            mode: PerspectiveMode::Off,
+            enabled: false,
+            mode: PerspectiveMode::default(),
             horizon_y: 0.45,
             vp1_x: 0.5,
             vp2_x: 0.85,
@@ -335,7 +327,45 @@ impl Default for PerspectiveRuler {
 
 impl PerspectiveRuler {
     pub fn is_active(&self) -> bool {
-        self.mode != PerspectiveMode::Off
+        self.enabled
+    }
+
+    /// Steps from off through every mode and back to off.
+    pub fn cycle(&mut self) {
+        let mut mode = self.mode;
+        step(&mut self.enabled, &mut mode, &PerspectiveMode::ALL);
+        self.set_mode(mode);
+    }
+
+    /// Changes the mode. Points the user left where they are by default take
+    /// the default places of the new mode: one in the middle, two apart.
+    pub fn set_mode(&mut self, mode: PerspectiveMode) {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.05;
+        match mode {
+            PerspectiveMode::TwoPoint if near(self.vp1_x, 0.5) => {
+                self.vp1_x = 0.15;
+                self.vp2_x = 0.85;
+            }
+            PerspectiveMode::OnePoint if near(self.vp1_x, 0.15) && near(self.vp2_x, 0.85) => {
+                self.vp1_x = 0.5;
+            }
+            _ => {}
+        }
+        self.mode = mode;
+    }
+
+    pub fn label(&self) -> &'static str {
+        if self.enabled { self.mode.label() } else { "Off" }
+    }
+
+    pub fn gpu_id(&self) -> u32 {
+        if !self.enabled {
+            return 0;
+        }
+        match self.mode {
+            PerspectiveMode::OnePoint => 1,
+            PerspectiveMode::TwoPoint => 2,
+        }
     }
 
     pub fn is_snapping(&self) -> bool {
@@ -630,7 +660,8 @@ mod tests {
         };
 
         let mut sym = SymmetryRuler::default();
-        sym.mode = SymmetryMode::Vertical;
+        assert_eq!(sym.expand_dabs(&[dab], 1000.0, 1000.0).len(), 1);
+        sym.enabled = true;
         let v = sym.expand_dabs(&[dab], 1000.0, 1000.0);
         assert_eq!(v.len(), 2);
         assert!((v[1].position[0] - 900.0).abs() < 1e-3);
@@ -650,9 +681,32 @@ mod tests {
     }
 
     #[test]
+    fn cycling_goes_from_off_through_the_modes_and_off_keeps_the_mode() {
+        let mut sym = SymmetryRuler::default();
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            sym.cycle();
+            seen.push(sym.label());
+        }
+        assert_eq!(seen, ["Vertical", "Horizontal", "4-Way", "Radial", "Off", "Vertical"]);
+        sym.mode = SymmetryMode::Quadrant;
+        sym.enabled = false;
+        assert_eq!((sym.mode, sym.gpu_id()), (SymmetryMode::Quadrant, 0));
+
+        let mut ruler = PerspectiveRuler::default();
+        ruler.cycle();
+        ruler.cycle();
+        assert_eq!((ruler.label(), ruler.vp1_x), ("2-Point", 0.15));
+        ruler.cycle();
+        assert_eq!(ruler.label(), "Off");
+        ruler.cycle();
+        assert_eq!((ruler.label(), ruler.vp1_x), ("1-Point", 0.5));
+    }
+
+    #[test]
     fn perspective_stroke_lock_snaps_toward_vanishing_point() {
         let mut ruler = PerspectiveRuler::default();
-        ruler.mode = PerspectiveMode::OnePoint;
+        ruler.enabled = true;
         ruler.horizon_y = 0.5;
         ruler.vp1_x = 0.5; // VP at (500, 500) on 1000x1000 canvas
 
