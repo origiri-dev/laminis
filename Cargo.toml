@@ -5,6 +5,8 @@ members = [
   "crates/canvas",
   "crates/color",
   "crates/project",
+  "crates/render",
+  "crates/render-wgpu",
   "crates/tablet",
 ]
 
@@ -18,12 +20,15 @@ laminis-brush = { path = "crates/brush" }
 laminis-canvas = { path = "crates/canvas" }
 laminis-color = { path = "crates/color" }
 laminis-project = { path = "crates/project" }
+laminis-render = { path = "crates/render" }
+laminis-render-wgpu = { path = "crates/render-wgpu" }
 laminis-tablet = { path = "crates/tablet" }
 # --- Crates.io ---
 anyhow = "1"
 bytemuck = { version = "1.21", features = ["derive"] }
 glam = { version = "0.33", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+lyon_tessellation = "1.0.23"
 lz4_flex = "0.11"
 octotablet = "0.1"
 pollster = "0.4"

@@ -1,0 +1,19 @@
+[package]
+name = "laminis-render-wgpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+laminis-color = { workspace = true }
+laminis-render = { workspace = true }
+
+#= Crates.io
+bytemuck = { workspace = true }
+glam = { workspace = true, features = ["bytemuck"] }
+wgpu = { workspace = true }
+
+[dev-dependencies]
+pollster = { workspace = true }
+# A real GPU backend; applications choose their own.
+wgpu = { workspace = true, features = ["vulkan", "dx12", "metal"] }

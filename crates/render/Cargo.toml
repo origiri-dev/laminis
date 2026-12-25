@@ -1,0 +1,12 @@
+[package]
+name = "laminis-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+laminis-color = { workspace = true }
+
+#= Crates.io
+glam = { workspace = true }
+lyon_tessellation = { workspace = true }
