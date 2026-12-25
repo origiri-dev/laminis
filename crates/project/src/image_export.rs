@@ -5,6 +5,7 @@ use std::io::{Cursor, Write};
 use std::path::Path;
 
 use image::codecs::jpeg::JpegEncoder;
+use laminis_color::{BlendSpace, over};
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
 
 use crate::error::ProjectError;
@@ -39,44 +40,27 @@ pub struct ImageExportOptions {
     /// Optional solid background color `[r, g, b, a]` to composite under transparent pixels.
     /// If `None`, transparency is preserved in PNG/WebP (JPEG always flattens onto white).
     pub background_color: Option<[u8; 4]>,
+    /// The document's blend space, in which the background shows through.
+    pub blend_space: BlendSpace,
 }
 
-impl Default for ImageExportOptions {
-    fn default() -> Self {
+impl ImageExportOptions {
+    /// Transparent pixels stay transparent, where the format has them.
+    pub fn new(blend_space: BlendSpace) -> Self {
         Self {
             background_color: None,
+            blend_space,
         }
     }
 }
 
-fn composite_background(rgba_pixels: &[u8], bg: [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgba_pixels.len());
-    let bg_r = bg[0] as f32 / 255.0;
-    let bg_g = bg[1] as f32 / 255.0;
-    let bg_b = bg[2] as f32 / 255.0;
-    let bg_a = bg[3] as f32 / 255.0;
-
-    for chunk in rgba_pixels.chunks_exact(4) {
-        let src_r = chunk[0] as f32 / 255.0;
-        let src_g = chunk[1] as f32 / 255.0;
-        let src_b = chunk[2] as f32 / 255.0;
-        let src_a = chunk[3] as f32 / 255.0;
-
-        let out_a = src_a + bg_a * (1.0 - src_a);
-        if out_a > 1e-6 {
-            let out_r = (src_r * src_a + bg_r * bg_a * (1.0 - src_a)) / out_a;
-            let out_g = (src_g * src_a + bg_g * bg_a * (1.0 - src_a)) / out_a;
-            let out_b = (src_b * src_a + bg_b * bg_a * (1.0 - src_a)) / out_a;
-
-            out.push((out_r * 255.0).round().clamp(0.0, 255.0) as u8);
-            out.push((out_g * 255.0).round().clamp(0.0, 255.0) as u8);
-            out.push((out_b * 255.0).round().clamp(0.0, 255.0) as u8);
-            out.push((out_a * 255.0).round().clamp(0.0, 255.0) as u8);
-        } else {
-            out.extend_from_slice(&[0, 0, 0, 0]);
-        }
-    }
-    out
+fn composite_background(rgba_pixels: &[u8], bg: [u8; 4], space: BlendSpace) -> Vec<u8> {
+    let background = space.enter_u8(bg);
+    let (pixels, _) = rgba_pixels.as_chunks::<4>();
+    pixels
+        .iter()
+        .flat_map(|&pixel| space.leave_u8(over(space.enter_u8(pixel), background)))
+        .collect()
 }
 
 /// Exports raw RGBA8 pixels to an encoded byte buffer in `format` (`Png`, `Jpeg`, or `WebP`).
@@ -101,7 +85,7 @@ pub fn export_canvas_to_format(
     };
 
     let processed = match bg {
-        Some(c) => composite_background(rgba_pixels, c),
+        Some(c) => composite_background(rgba_pixels, c, options.blend_space),
         None => rgba_pixels.to_vec(),
     };
 
@@ -191,13 +175,14 @@ mod tests {
             &rgba,
             width,
             height,
-            &ImageExportOptions::default(),
+            &ImageExportOptions::new(BlendSpace::Srgb),
         )
         .expect("Transparent PNG export should succeed");
         assert_eq!(&transparent_png[0..8], b"\x89PNG\r\n\x1a\n");
 
         let white_bg_opts = ImageExportOptions {
             background_color: Some([255, 255, 255, 255]),
+            blend_space: BlendSpace::Srgb,
         };
         let opaque_png = export_canvas_to_png(&rgba, width, height, &white_bg_opts)
             .expect("Opaque PNG export should succeed");
@@ -218,7 +203,7 @@ mod tests {
             4,
             4,
             ImageExportFormat::Jpeg { quality: 90 },
-            &ImageExportOptions::default(),
+            &ImageExportOptions::new(BlendSpace::Srgb),
         )
         .expect("JPEG export");
         assert_eq!(&jpg[0..2], &[0xFF, 0xD8]);
@@ -228,7 +213,7 @@ mod tests {
             4,
             4,
             ImageExportFormat::WebP,
-            &ImageExportOptions::default(),
+            &ImageExportOptions::new(BlendSpace::Srgb),
         )
         .expect("WebP export");
         assert_eq!(&webp[0..4], b"RIFF");

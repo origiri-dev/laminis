@@ -3,11 +3,9 @@ resolver = "3"
 members = [
   "crates/brush",
   "crates/canvas",
-  "crates/core",
+  "crates/color",
   "crates/project",
-  "crates/scene",
   "crates/tablet",
-  "crates/viewport",
 ]
 
 [workspace.package]
@@ -18,27 +16,22 @@ rust-version = "1.95"
 [workspace.dependencies]
 laminis-brush = { path = "crates/brush" }
 laminis-canvas = { path = "crates/canvas" }
-laminis-core = { path = "crates/core" }
+laminis-color = { path = "crates/color" }
 laminis-project = { path = "crates/project" }
-laminis-scene = { path = "crates/scene" }
 laminis-tablet = { path = "crates/tablet" }
-laminis-viewport = { path = "crates/viewport" }
 # --- Crates.io ---
 anyhow = "1"
-bevy_ecs = "0.19"
 bytemuck = { version = "1.21", features = ["derive"] }
-directories = "6.0"
 glam = { version = "0.33", features = ["serde"] }
-gltf = "1.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lz4_flex = "0.11"
 octotablet = "0.1"
+pollster = "0.4"
 raw-window-handle = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
 wgpu = { version = "30", default-features = false, features = ["wgsl"] }
-wgpu-types = "30"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [profile.dev.package."*"]

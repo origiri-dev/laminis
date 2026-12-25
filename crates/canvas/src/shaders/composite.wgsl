@@ -1,19 +1,20 @@
 // Canvas presentation shaders:
-// 1. `vs_bg` / `fs_bg`: renders the full canvas paper/checkerboard/solid background.
-// 2. `vs_tile` / `fs_tile`: composites visible Rgba16Float linear tiles over the background,
-//    converting linear -> sRGB with subtle triangular dithering to eliminate 8-bit banding.
-// 3. `vs_cursor` / `fs_cursor`: renders a dual-contrast brush cursor ring in screen space.
+// 1. `vs_bg` / `fs_bg`: the paper, checkerboard or solid background.
+// 2. `vs_tile` / `fs_tile`: the composited tiles over the background, on working
+//    values, then converted to sRGB for the screen.
+
+// Whether stored colors are finer than the screen's 8 bits, so rounding them
+// would show bands. 8-bit documents are shown exactly.
+override dither: bool = false;
 
 struct DisplayUniforms {
     canvas_size: vec2<f32>,
     viewport_size: vec2<f32>,
     view_proj: mat4x4<f32>,
-    // bg_mode: 0 = White paper, 1 = Checkerboard, 2 = Solid color
-    bg_color_linear: vec4<f32>,
-    bg_mode: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    // The background's color and the other color of its checkerboard, as
+    // working values.
+    bg_color: vec4<f32>,
+    bg_other: vec4<f32>,
 };
 
 struct TileDrawUniforms {
@@ -28,41 +29,17 @@ struct TileDrawUniforms {
 @group(1) @binding(1) var t_tile: texture_2d<f32>;
 @group(1) @binding(2) var s_tile: sampler;
 
-fn linear_channel_to_srgb(c: f32) -> f32 {
-    let clamped = clamp(c, 0.0, 1.0);
-    if (clamped <= 0.0031308) {
-        return clamped * 12.92;
-    }
-    return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055;
+fn background_at(canvas_pixel: vec2<f32>) -> vec3<f32> {
+    let cell = floor(canvas_pixel / 16.0);
+    return select(u_disp.bg_other.rgb, u_disp.bg_color.rgb, (cell.x + cell.y) % 2.0 == 0.0);
 }
 
-fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        linear_channel_to_srgb(rgb.r),
-        linear_channel_to_srgb(rgb.g),
-        linear_channel_to_srgb(rgb.b),
-    );
-}
-
-// Triangular-distribution dither in [-0.5/255, +0.5/255] to prevent 8-bit gradient banding.
-fn dither_tri(frag_xy: vec2<f32>) -> f32 {
-    let n1 = fract(sin(dot(frag_xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
-    let n2 = fract(sin(dot(frag_xy + vec2<f32>(1.7, 3.1), vec2<f32>(39.346, 11.135))) * 43758.5453);
-    return (n1 + n2 - 1.0) / 255.0;
-}
-
-fn eval_canvas_bg_linear(canvas_pixel: vec2<f32>) -> vec3<f32> {
-    if (u_disp.bg_mode == 1u) {
-        let check_size = 16.0;
-        let check = (floor(canvas_pixel.x / check_size) + floor(canvas_pixel.y / check_size)) % 2.0;
-        // sRGB ~0.82 and ~0.95 converted to linear
-        return select(vec3<f32>(0.64, 0.64, 0.64), vec3<f32>(0.89, 0.89, 0.89), check == 0.0);
+fn present(working: vec3<f32>, frag_xy: vec2<f32>) -> vec4<f32> {
+    var srgb = to_srgb(working);
+    if (dither) {
+        srgb = clamp(srgb + dither_tri(frag_xy), vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    if (u_disp.bg_mode == 2u) {
-        return u_disp.bg_color_linear.rgb;
-    }
-    // White paper
-    return vec3<f32>(1.0, 1.0, 1.0);
+    return vec4<f32>(srgb, 1.0);
 }
 
 struct CanvasVertexOut {
@@ -89,9 +66,7 @@ fn vs_bg(@builtin(vertex_index) vid: u32) -> CanvasVertexOut {
 
 @fragment
 fn fs_bg(in: CanvasVertexOut) -> @location(0) vec4<f32> {
-    let bg_lin = eval_canvas_bg_linear(in.canvas_pixel);
-    let srgb = clamp(linear_to_srgb(bg_lin) + dither_tri(in.clip_pos.xy), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb, 1.0);
+    return present(background_at(in.canvas_pixel), in.clip_pos.xy);
 }
 
 @vertex
@@ -112,11 +87,7 @@ fn vs_tile(@builtin(vertex_index) vid: u32) -> CanvasVertexOut {
 
 @fragment
 fn fs_tile(in: CanvasVertexOut) -> @location(0) vec4<f32> {
-    let bg_lin = eval_canvas_bg_linear(in.canvas_pixel);
     let comp = textureSample(t_tile, s_tile, in.tile_uv);
-
-    // Premultiplied linear over opaque background: comp.rgb + bg * (1 - comp.a)
-    let linear_final = comp.rgb + bg_lin * (1.0 - clamp(comp.a, 0.0, 1.0));
-    let srgb = clamp(linear_to_srgb(linear_final) + dither_tri(in.clip_pos.xy), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb, 1.0);
+    let rest = 1.0 - clamp(comp.a, 0.0, 1.0);
+    return present(comp.rgb + background_at(in.canvas_pixel) * rest, in.clip_pos.xy);
 }

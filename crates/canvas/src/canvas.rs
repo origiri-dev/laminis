@@ -1,47 +1,45 @@
-//! Central 2D GPU-first sparse-tile canvas orchestrator (`256×256` `Rgba16Float` linear + CoW undo).
+//! Central 2D GPU-first sparse-tile canvas orchestrator (`256×256` tiles + CoW undo).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use glam::Vec2;
 use laminis_brush::{BrushSettings, DabInstance};
+use laminis_color::{BlendMode, PixelFormat, over};
 
-use crate::color::{
-    f16_premul_to_rgba8_srgb, f16_premul_to_srgb_f32, f16_to_f32, f32_to_f16, linear_to_srgb,
-    rgba8_srgb_to_f16_premul, srgb_to_linear,
-};
 use crate::composite_pipeline::{CanvasBackground, CompositePipeline, CursorOverlay};
 use crate::dab_pipeline::DabPipeline;
-use crate::filter::{FilterKind, FilterParams, FilterPipeline, FilterSession, expand_filter_coords};
+use crate::filter::{
+    FilterKind, FilterParams, FilterPipeline, FilterSession, expand_filter_coords,
+};
 use crate::flood_fill::{FillReference, FillSettings, compute_flood_fill_mask};
 use crate::guides::{CanvasGuides, ShapeKind, generate_shape_outline_dabs};
 use crate::history::HistoryManager;
 use crate::layer::{
-    BlendMode, Layer, LayerMetadata, effective_opacity, effective_visibility,
-    is_effectively_locked,
+    Layer, LayerMetadata, effective_opacity, effective_visibility, is_effectively_locked,
 };
 use crate::scratch::{ScratchBuffer, StrokeBlendMode};
 use crate::selection::{SelectionMask, SelectionMode};
 use crate::smudge::ColorSmudgeEngine;
 use crate::tile::{
-    CanvasColorDepth, SparseTileGrid, TILE_SIZE, TileCoord, TilePool, TileSlot, TileTexture,
-    compress_raw_tile, decompress_tile_raw,
-    tiles_for_rect,
+    SparseTileGrid, TILE_PIXELS, TILE_SIZE, TileCoord, TilePool, TileSlot, TileTexture,
+    compress_raw_tile, decompress_tile_raw, texture_format, tile_byte_size, tiles_for_rect,
 };
 use crate::transform::CanvasTransform;
 use crate::transform_session::{TransformParams, TransformSession};
 
 /// Central 2D GPU-accelerated sparse-tile canvas engine.
 ///
-/// - Internal pixel representation: `256 × 256` sparse `Rgba16Float` linear premultiplied tiles.
+/// - Pixels: sparse `256 × 256` premultiplied tiles in the document's [`PixelFormat`]. Everything
+///   in here is computed on working values; only brush colors, images and the background enter
+///   as sRGB, and only the screen, exports and the eyedropper leave as sRGB.
 /// - Undo/Redo: zero-copy Copy-on-Write (`Arc<TileTexture>`) handle swaps.
 /// - Composite cache: only visible dirty tiles are re-blended on each frame.
 pub struct Canvas {
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
-    pub color_depth: CanvasColorDepth,
-    pub format: wgpu::TextureFormat,
+    pixel_format: PixelFormat,
     display_format: wgpu::TextureFormat,
     pub layers: Vec<Layer>,
     pub active_layer_idx: usize,
@@ -70,47 +68,32 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    /// A blank white document. How its colors are mixed and stored stays the
+    /// same for its whole life.
     pub fn new(
         device: &wgpu::Device,
         width: u32,
         height: u32,
         display_format: wgpu::TextureFormat,
+        pixel_format: PixelFormat,
     ) -> Self {
-        Self::new_with_depth(
-            device,
-            width,
-            height,
-            display_format,
-            CanvasColorDepth::Rgba16Float,
-        )
-    }
-
-    pub fn new_with_depth(
-        device: &wgpu::Device,
-        width: u32,
-        height: u32,
-        display_format: wgpu::TextureFormat,
-        color_depth: CanvasColorDepth,
-    ) -> Self {
-        let tile_format = color_depth.wgpu_format();
         let base_layer = Layer::new(1, "Layer 1".into());
-        let tile_pool = TilePool::new(64, tile_format);
+        let tile_pool = TilePool::new(64, texture_format(pixel_format));
         let history = HistoryManager::new(64);
-        let dab_pipeline = DabPipeline::new(device, tile_format);
-        let composite_pipeline = CompositePipeline::new(device, tile_format, display_format);
-        let filter_pipeline = FilterPipeline::new(device, tile_format);
+        let dab_pipeline = DabPipeline::new(device, pixel_format);
+        let composite_pipeline = CompositePipeline::new(device, pixel_format, display_format);
+        let filter_pipeline = FilterPipeline::new(device, pixel_format);
         let transform = CanvasTransform::new(
             Vec2::new(width as f32, height as f32),
             Vec2::new(960.0, 640.0),
         );
-        let smudge_engine = ColorSmudgeEngine::new(width, height);
+        let smudge_engine = ColorSmudgeEngine::new(width, height, pixel_format.blend_space);
 
         Self {
             width,
             height,
             dpi: 350,
-            color_depth,
-            format: tile_format,
+            pixel_format,
             display_format,
             layers: vec![base_layer],
             active_layer_idx: 0,
@@ -134,6 +117,10 @@ impl Canvas {
             dirty_tiles: HashSet::new(),
             active_stroke_tiles: HashSet::new(),
         }
+    }
+
+    pub fn pixel_format(&self) -> PixelFormat {
+        self.pixel_format
     }
 
     pub fn active_layer(&self) -> &Layer {
@@ -350,12 +337,7 @@ impl Canvas {
 
     /// GPU-merges raster layer `index` down onto the raster layer immediately below (`index - 1`),
     /// preserving blend mode, opacity, and clipping mask, with CoW undo snapshot on the target layer.
-    pub fn merge_down(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        index: usize,
-    ) -> bool {
+    pub fn merge_down(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> bool {
         if index == 0 || index >= self.layers.len() {
             return false;
         }
@@ -469,7 +451,10 @@ impl Canvas {
 
     /// Reorders layer `from_index` (plus descendants if it is a folder) to stack position `to_index`.
     pub fn reorder_layer(&mut self, from_index: usize, to_index: usize) -> bool {
-        if from_index >= self.layers.len() || to_index >= self.layers.len() || from_index == to_index {
+        if from_index >= self.layers.len()
+            || to_index >= self.layers.len()
+            || from_index == to_index
+        {
             return false;
         }
         let subtree = self.subtree_indices(from_index);
@@ -732,8 +717,7 @@ impl Canvas {
             return;
         }
 
-        if self.scratch.mode == StrokeBlendMode::Erase
-            || (smudge_rate <= 0.0 && color_rate >= 1.0)
+        if self.scratch.mode == StrokeBlendMode::Erase || (smudge_rate <= 0.0 && color_rate >= 1.0)
         {
             self.render_dabs(device, queue, encoder, dabs);
             return;
@@ -843,73 +827,52 @@ impl Canvas {
         self.tile_pool.shrink_to(0);
     }
 
-    /// Ensures every [`TileSlot::Compressed`] on `layer_idx` is decompressed into a GPU tile.
-    pub fn hydrate_layer(
-        &mut self,
-        layer_idx: usize,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) {
-        let Some(layer) = self.layers.get_mut(layer_idx) else {
-            return;
-        };
-        let to_hydrate: Vec<(TileCoord, Arc<crate::tile::CompressedTile>)> = layer
-            .tiles
-            .iter_slots()
-            .filter_map(|(c, s)| match s {
-                TileSlot::Compressed(comp) => Some((c, comp.clone())),
-                _ => None,
-            })
-            .collect();
-        if to_hydrate.is_empty() {
-            return;
-        }
-        let bytes_per_row = self.color_depth.bytes_per_row();
-        for (coord, comp) in to_hydrate {
-            if let Some(raw) = decompress_tile_raw(&comp) {
-                let tile = self.tile_pool.acquire_uninitialized(device);
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tile.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &raw,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(bytes_per_row),
-                        rows_per_image: Some(TILE_SIZE),
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE,
-                        height: TILE_SIZE,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                if let Some(old) = layer.tiles.insert_slot(coord, TileSlot::Gpu(Arc::new(tile))) {
-                    self.tile_pool.release_slot(old);
-                }
+    /// Brings every tile of a layer onto the GPU. Whatever edits or reads a
+    /// layer's textures calls this first.
+    pub fn hydrate_layer(&mut self, layer_idx: usize, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.hydrate(layer_idx, true, device, queue);
+    }
+
+    /// Makes every visible layer ready for compositing, which takes tiles of
+    /// one color as they are.
+    pub fn hydrate_visible_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        for i in 0..self.layers.len() {
+            if effective_visibility(&self.layers, i) {
+                self.hydrate(i, false, device, queue);
             }
         }
     }
 
-    /// Hydrates all currently visible layers so compositing never encounters compressed tiles.
-    pub fn hydrate_visible_layers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        for i in 0..self.layers.len() {
-            if effective_visibility(&self.layers, i) {
-                self.hydrate_layer(i, device, queue);
-            }
+    fn hydrate(
+        &mut self,
+        layer_idx: usize,
+        solids: bool,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        let Some(layer) = self.layers.get(layer_idx) else {
+            return;
+        };
+        let away: Vec<(TileCoord, TileSlot)> = layer
+            .tiles
+            .iter_slots()
+            .filter(|(_, slot)| match slot {
+                TileSlot::Gpu(_) => false,
+                TileSlot::Solid(_) => solids,
+                TileSlot::Compressed(_) => true,
+            })
+            .map(|(coord, slot)| (coord, slot.clone()))
+            .collect();
+        for (coord, slot) in away {
+            let bytes = self.read_slot_raw(device, queue, &slot);
+            let tile = self.tile_pool.acquire_uninitialized(device);
+            tile.upload(queue, self.pixel_format, &bytes);
+            self.layers[layer_idx].tiles.insert(coord, Arc::new(tile));
         }
     }
 
     /// Offloads all GPU tiles on `layer_idx` into `Empty`, `Solid`, or LZ4 `Compressed` CPU slots.
-    pub fn offload_layer(
-        &mut self,
-        layer_idx: usize,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) {
+    pub fn offload_layer(&mut self, layer_idx: usize, device: &wgpu::Device, queue: &wgpu::Queue) {
         if layer_idx >= self.layers.len() {
             return;
         }
@@ -920,7 +883,7 @@ impl Canvas {
             .collect();
         for (coord, tile) in gpu_coords {
             let raw = self.read_tile_raw(device, queue, tile.as_ref());
-            let replacement = compress_raw_tile(self.color_depth, &raw);
+            let replacement = compress_raw_tile(self.pixel_format, &raw);
             let old = match replacement {
                 Some(slot) => self.layers[layer_idx].tiles.insert_slot(coord, slot),
                 None => self.layers[layer_idx].tiles.remove_slot(coord),
@@ -935,10 +898,11 @@ impl Canvas {
             self.offload_layer(i, device, queue);
         }
         self.composite_tiles.clear_into_pool(&mut self.tile_pool);
-        self.history.offload_old_with(0, &mut self.tile_pool, |tex| {
-            let raw = Self::read_tile_raw_with_depth(self.color_depth, device, queue, tex);
-            compress_raw_tile(self.color_depth, &raw)
-        });
+        self.history
+            .offload_old_with(0, &mut self.tile_pool, |tex| {
+                let raw = Self::read_tile_bytes(self.pixel_format, device, queue, tex);
+                compress_raw_tile(self.pixel_format, &raw)
+            });
         self.tile_pool.shrink_to(0);
     }
 
@@ -959,13 +923,15 @@ impl Canvas {
             .collect();
         for (coord, tile) in gpu_coords {
             let raw = self.read_tile_raw(device, queue, tile.as_ref());
-            match compress_raw_tile(self.color_depth, &raw) {
+            match compress_raw_tile(self.pixel_format, &raw) {
                 None => {
                     let old = self.layers[layer_idx].tiles.remove_slot(coord);
                     self.tile_pool.release_slot_opt(old);
                 }
                 Some(TileSlot::Solid(c)) => {
-                    let old = self.layers[layer_idx].tiles.insert_slot(coord, TileSlot::Solid(c));
+                    let old = self.layers[layer_idx]
+                        .tiles
+                        .insert_slot(coord, TileSlot::Solid(c));
                     self.tile_pool.release_slot_opt(old);
                 }
                 Some(TileSlot::Compressed(_)) | Some(TileSlot::Gpu(_)) => {}
@@ -981,11 +947,12 @@ impl Canvas {
                 self.offload_layer(i, device, queue);
             }
         }
-        let depth = self.color_depth;
-        self.history.offload_old_with(128, &mut self.tile_pool, |tex| {
-            let raw = Self::read_tile_raw_with_depth(depth, device, queue, tex);
-            compress_raw_tile(depth, &raw)
-        });
+        let format = self.pixel_format;
+        self.history
+            .offload_old_with(128, &mut self.tile_pool, |tex| {
+                let raw = Self::read_tile_bytes(format, device, queue, tex);
+                compress_raw_tile(format, &raw)
+            });
         self.tile_pool.shrink_to(16);
     }
 
@@ -1062,8 +1029,14 @@ impl Canvas {
     ) {
         self.hydrate_visible_layers(device, queue);
         let (min_pt, max_pt) = self.transform.visible_canvas_bounds();
-        let visible_coords =
-            tiles_for_rect(min_pt.x, min_pt.y, max_pt.x, max_pt.y, self.width, self.height);
+        let visible_coords = tiles_for_rect(
+            min_pt.x,
+            min_pt.y,
+            max_pt.x,
+            max_pt.y,
+            self.width,
+            self.height,
+        );
 
         // Only re-composite dirty tiles that are actually visible in the viewport
         let dirty_visible: Vec<TileCoord> = visible_coords
@@ -1208,14 +1181,10 @@ impl Canvas {
             queue.submit(Some(enc.finish()));
         }
 
-        let bg_lin = self.background.linear_rgb_at(x, y);
+        let space = self.pixel_format.blend_space;
+        let background = self.background.working_at(space, x, y);
         let Some(tile) = self.composite_tiles.get(coord) else {
-            return [
-                linear_to_srgb(bg_lin[0]),
-                linear_to_srgb(bg_lin[1]),
-                linear_to_srgb(bg_lin[2]),
-                1.0,
-            ];
+            return space.leave(background);
         };
 
         let local_x = x % TILE_SIZE;
@@ -1266,111 +1235,79 @@ impl Canvas {
 
         if let Ok(Ok(())) = rx.recv() {
             if let Ok(view) = slice.get_mapped_range() {
-                let f16_px = [
-                    u16::from_le_bytes([view[0], view[1]]),
-                    u16::from_le_bytes([view[2], view[3]]),
-                    u16::from_le_bytes([view[4], view[5]]),
-                    u16::from_le_bytes([view[6], view[7]]),
-                ];
+                let pixel = self
+                    .pixel_format
+                    .decode(&view[..self.pixel_format.bytes_per_pixel()])[0];
                 drop(view);
                 staging_buf.unmap();
-
-                let a = f16_to_f32(f16_px[3]).clamp(0.0, 1.0);
-                let lr = f16_to_f32(f16_px[0]) + bg_lin[0] * (1.0 - a);
-                let lg = f16_to_f32(f16_px[1]) + bg_lin[1] * (1.0 - a);
-                let lb = f16_to_f32(f16_px[2]) + bg_lin[2] * (1.0 - a);
-                return [linear_to_srgb(lr), linear_to_srgb(lg), linear_to_srgb(lb), 1.0];
+                return space.leave(over(pixel, background));
             }
         }
-        let _ = f16_premul_to_srgb_f32([0, 0, 0, 0]);
-        [
-            linear_to_srgb(bg_lin[0]),
-            linear_to_srgb(bg_lin[1]),
-            linear_to_srgb(bg_lin[2]),
-            1.0,
-        ]
+        space.leave(background)
     }
 
-    /// Reads one `256 × 256` GPU tile back to CPU as `Vec<[u16; 4]>` (converting `Rgba8` -> `f16` if needed).
-    fn read_tile_f16(
+    /// The working values of a stored tile, wherever it is kept.
+    fn slot_pixels(
         &self,
-        tile: &TileTexture,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-    ) -> Vec<[u16; 4]> {
-        let raw = self.read_tile_raw(device, queue, tile);
-        let mut pixels = vec![[0u16; 4]; (TILE_SIZE * TILE_SIZE) as usize];
-        match self.color_depth {
-            CanvasColorDepth::Rgba16Float => {
-                let u16_slice: &[u16] = bytemuck::cast_slice(&raw);
-                for (dst, chunk) in pixels.iter_mut().zip(u16_slice.chunks_exact(4)) {
-                    *dst = [chunk[0], chunk[1], chunk[2], chunk[3]];
-                }
-            }
-            CanvasColorDepth::Rgba8 => {
-                for (dst, chunk) in pixels.iter_mut().zip(raw.chunks_exact(4)) {
-                    *dst = [
-                        f32_to_f16(chunk[0] as f32 / 255.0),
-                        f32_to_f16(chunk[1] as f32 / 255.0),
-                        f32_to_f16(chunk[2] as f32 / 255.0),
-                        f32_to_f16(chunk[3] as f32 / 255.0),
-                    ];
-                }
-            }
+        slot: &TileSlot,
+    ) -> Vec<[f32; 4]> {
+        match slot {
+            TileSlot::Solid(color) => vec![*color; TILE_PIXELS],
+            slot => self
+                .pixel_format
+                .decode(&self.read_slot_raw(device, queue, slot)),
         }
-        pixels
     }
 
-    /// Uploads `Vec<[u16; 4]>` linear premultiplied pixels into `tile`, converting to `Rgba8` when needed.
-    fn write_tile_from_f16(
+    /// The working values of one tile of a layer; transparent where it has none.
+    fn layer_tile_pixels(
         &self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
-        tile: &TileTexture,
-        pixels: &[[u16; 4]],
-    ) {
-        let bytes_per_row = self.color_depth.bytes_per_row();
-        let u8_buf;
-        let payload: &[u8] = match self.color_depth {
-            CanvasColorDepth::Rgba16Float => bytemuck::cast_slice(pixels),
-            CanvasColorDepth::Rgba8 => {
-                let mut tmp = Vec::with_capacity(pixels.len() * 4);
-                for px in pixels {
-                    tmp.push((f16_to_f32(px[0]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                    tmp.push((f16_to_f32(px[1]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                    tmp.push((f16_to_f32(px[2]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                    tmp.push((f16_to_f32(px[3]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                }
-                u8_buf = tmp;
-                &u8_buf
-            }
-        };
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tile.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            payload,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(TILE_SIZE),
-            },
-            wgpu::Extent3d {
-                width: TILE_SIZE,
-                height: TILE_SIZE,
-                depth_or_array_layers: 1,
-            },
-        );
+        layer_idx: usize,
+        coord: TileCoord,
+    ) -> Vec<[f32; 4]> {
+        match self.layers[layer_idx].tiles.get_slot(coord) {
+            Some(slot) => self.slot_pixels(device, queue, slot),
+            None => vec![[0.0; 4]; TILE_PIXELS],
+        }
     }
 
-    /// Exports the flattened composite canvas as sRGB RGBA8 pixels (with canvas background applied).
-    pub fn export_preview_pixels(
+    /// Replaces one tile of a layer. A transparent tile is not kept.
+    fn put_layer_tile(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-    ) -> Vec<u8> {
+        layer_idx: usize,
+        coord: TileCoord,
+        pixels: &[[f32; 4]],
+    ) {
+        let old = if pixels.iter().any(|p| p[3] > 0.0) {
+            let tile = self.tile_pool.acquire_uninitialized(device);
+            tile.upload(queue, self.pixel_format, &self.pixel_format.encode(pixels));
+            let slot = TileSlot::Gpu(Arc::new(tile));
+            self.layers[layer_idx].tiles.insert_slot(coord, slot)
+        } else {
+            self.layers[layer_idx].tiles.remove_slot(coord)
+        };
+        self.tile_pool.release_slot_opt(old);
+        self.dirty_tiles.insert(coord);
+    }
+
+    /// Where a tile's pixels are on the canvas: `(index in the tile, x, y)`,
+    /// without the part of the tile past the canvas's edges.
+    fn tile_area(&self, coord: TileCoord) -> impl Iterator<Item = (usize, u32, u32)> + use<> {
+        let (ox, oy) = coord.pixel_origin();
+        let w = self.width.saturating_sub(ox).min(TILE_SIZE);
+        let h = self.height.saturating_sub(oy).min(TILE_SIZE);
+        (0..h)
+            .flat_map(move |y| (0..w).map(move |x| ((y * TILE_SIZE + x) as usize, ox + x, oy + y)))
+    }
+
+    /// Exports the flattened composite canvas as sRGB RGBA8 pixels (with canvas background applied).
+    pub fn export_preview_pixels(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
         self.hydrate_visible_layers(device, queue);
         // Ensure every occupied dirty tile is composited
         let mut all_dirty: Vec<TileCoord> = self.dirty_tiles.iter().copied().collect();
@@ -1396,13 +1333,9 @@ impl Canvas {
         match self.background {
             CanvasBackground::White => out.fill(255),
             CanvasBackground::Checkerboard => {}
-            CanvasBackground::Solid(c) => {
-                let px = [
-                    (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                    (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                ];
+            CanvasBackground::Solid(_) => {
+                let space = self.pixel_format.blend_space;
+                let px = space.leave_u8(self.background.working_at(space, 0, 0));
                 for chunk in out.chunks_exact_mut(4) {
                     chunk.copy_from_slice(&px);
                 }
@@ -1410,41 +1343,19 @@ impl Canvas {
         }
 
         let coords: Vec<TileCoord> = self.composite_tiles.coords().collect();
+        let space = self.pixel_format.blend_space;
         for coord in coords {
-            let Some(tile) = self.composite_tiles.get(coord) else {
+            let Some(slot) = self.composite_tiles.get_slot(coord) else {
                 continue;
             };
-            let tile_f16 = self.read_tile_f16(tile.as_ref(), device, queue);
-            let (ox, oy) = coord.pixel_origin();
-            let copy_w = (self.width.saturating_sub(ox)).min(TILE_SIZE);
-            let copy_h = (self.height.saturating_sub(oy)).min(TILE_SIZE);
-
-            for ly in 0..copy_h {
-                let cy = oy + ly;
-                let tile_row = (ly * TILE_SIZE) as usize;
-                let out_row = (cy * self.width) as usize;
-                for lx in 0..copy_w {
-                    let cx = ox + lx;
-                    let f16_px = tile_f16[tile_row + lx as usize];
-                    let rgba = match self.background {
-                        CanvasBackground::Checkerboard => f16_premul_to_rgba8_srgb(f16_px),
-                        bg => {
-                            let a = f16_to_f32(f16_px[3]).clamp(0.0, 1.0);
-                            let bg_lin = bg.linear_rgb_at(cx, cy);
-                            let r = linear_to_srgb(f16_to_f32(f16_px[0]) + bg_lin[0] * (1.0 - a));
-                            let g = linear_to_srgb(f16_to_f32(f16_px[1]) + bg_lin[1] * (1.0 - a));
-                            let b = linear_to_srgb(f16_to_f32(f16_px[2]) + bg_lin[2] * (1.0 - a));
-                            [
-                                (r * 255.0 + 0.5) as u8,
-                                (g * 255.0 + 0.5) as u8,
-                                (b * 255.0 + 0.5) as u8,
-                                255,
-                            ]
-                        }
-                    };
-                    let idx = (out_row + cx as usize) * 4;
-                    out[idx..idx + 4].copy_from_slice(&rgba);
-                }
+            let pixels = self.slot_pixels(device, queue, slot);
+            for (at, x, y) in self.tile_area(coord) {
+                let shown = match self.background {
+                    CanvasBackground::Checkerboard => pixels[at],
+                    background => over(pixels[at], background.working_at(space, x, y)),
+                };
+                let idx = ((y * self.width + x) * 4) as usize;
+                out[idx..idx + 4].copy_from_slice(&space.leave_u8(shown));
             }
         }
         out
@@ -1461,23 +1372,12 @@ impl Canvas {
         let Some(layer) = self.layers.get(layer_idx) else {
             return out;
         };
-
-        for (coord, tile) in layer.tiles.iter() {
-            let tile_f16 = self.read_tile_f16(tile.as_ref(), device, queue);
-            let (ox, oy) = coord.pixel_origin();
-            let copy_w = (self.width.saturating_sub(ox)).min(TILE_SIZE);
-            let copy_h = (self.height.saturating_sub(oy)).min(TILE_SIZE);
-
-            for ly in 0..copy_h {
-                let cy = oy + ly;
-                let tile_row = (ly * TILE_SIZE) as usize;
-                let out_row = (cy * self.width) as usize;
-                for lx in 0..copy_w {
-                    let cx = ox + lx;
-                    let rgba = f16_premul_to_rgba8_srgb(tile_f16[tile_row + lx as usize]);
-                    let idx = (out_row + cx as usize) * 4;
-                    out[idx..idx + 4].copy_from_slice(&rgba);
-                }
+        let space = self.pixel_format.blend_space;
+        for (coord, slot) in layer.tiles.iter_slots() {
+            let pixels = self.slot_pixels(device, queue, slot);
+            for (at, x, y) in self.tile_area(coord) {
+                let idx = ((y * self.width + x) * 4) as usize;
+                out[idx..idx + 4].copy_from_slice(&space.leave_u8(pixels[at]));
             }
         }
         out
@@ -1503,49 +1403,23 @@ impl Canvas {
         self.layers[layer_idx].clear(&mut self.tile_pool);
         self.dirty_tiles.extend(old_coords);
 
-        let (grid_w, grid_h) = crate::tile::tile_grid_dims(self.width, self.height);
-        let mut tile_buf = vec![0u16; (TILE_SIZE * TILE_SIZE * 4) as usize];
-
-        for ty in 0..grid_h {
-            for tx in 0..grid_w {
-                let coord = TileCoord::new(tx, ty);
-                let (ox, oy) = coord.pixel_origin();
-                let copy_w = (self.width.saturating_sub(ox)).min(TILE_SIZE);
-                let copy_h = (self.height.saturating_sub(oy)).min(TILE_SIZE);
-
-                let mut non_empty = false;
-                tile_buf.fill(0);
-
-                for ly in 0..copy_h {
-                    let cy = oy + ly;
-                    let src_row = (cy * self.width) as usize;
-                    let dst_row = (ly * TILE_SIZE) as usize;
-                    for lx in 0..copy_w {
-                        let cx = ox + lx;
-                        let s_idx = (src_row + cx as usize) * 4;
-                        let a = rgba_data[s_idx + 3];
-                        if a != 0 {
-                            non_empty = true;
-                            let f16_px = rgba8_srgb_to_f16_premul([
-                                rgba_data[s_idx],
-                                rgba_data[s_idx + 1],
-                                rgba_data[s_idx + 2],
-                                a,
-                            ]);
-                            let d_idx = (dst_row + lx as usize) * 4;
-                            tile_buf[d_idx..d_idx + 4].copy_from_slice(&f16_px);
-                        }
-                    }
-                }
-
-                if non_empty {
-                    let tile = self.tile_pool.acquire_uninitialized(device);
-                    self.write_tile_from_f16(queue, &tile, bytemuck::cast_slice(&tile_buf));
-                    self.layers[layer_idx].tiles.insert(coord, Arc::new(tile));
-                    self.dirty_tiles.insert(coord);
-                }
+        let space = self.pixel_format.blend_space;
+        let mut pixels = vec![[0.0f32; 4]; TILE_PIXELS];
+        for coord in self.grid_coords() {
+            pixels.fill([0.0; 4]);
+            for (at, x, y) in self.tile_area(coord) {
+                let idx = ((y * self.width + x) * 4) as usize;
+                let rgba = std::array::from_fn(|c| rgba_data[idx + c]);
+                pixels[at] = space.enter_u8(rgba);
             }
+            self.put_layer_tile(device, queue, layer_idx, coord, &pixels);
         }
+    }
+
+    /// Every tile of the canvas.
+    fn grid_coords(&self) -> Vec<TileCoord> {
+        let (width, height) = (self.width as f32, self.height as f32);
+        tiles_for_rect(0.0, 0.0, width, height, self.width, self.height)
     }
 
     // -------------------------------------------------------------------------
@@ -1638,11 +1512,7 @@ impl Canvas {
 
     /// Clears all pixels inside the active selection (or the whole layer if no selection is active)
     /// with full CoW undo history support.
-    pub fn clear_selected_pixels(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> bool {
+    pub fn clear_selected_pixels(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         if !self.can_paint_active_layer() {
             return false;
         }
@@ -1659,17 +1529,20 @@ impl Canvas {
         self.history
             .push_tiles(layer_id, snapshot, &mut self.tile_pool);
 
-        let mut rgba = self.read_layer_pixels(idx, device, queue);
-        for (i, &sel_v) in self.selection.data.iter().enumerate() {
-            if sel_v >= 128 {
-                let off = i * 4;
-                rgba[off] = 0;
-                rgba[off + 1] = 0;
-                rgba[off + 2] = 0;
-                rgba[off + 3] = 0;
+        let coords: Vec<TileCoord> = self.layers[idx].tiles.coords().collect();
+        for coord in coords {
+            let mut pixels = self.layer_tile_pixels(device, queue, idx, coord);
+            let mut changed = false;
+            for (at, x, y) in self.tile_area(coord) {
+                if self.selection.is_selected(x, y) {
+                    pixels[at] = [0.0; 4];
+                    changed = true;
+                }
+            }
+            if changed {
+                self.put_layer_tile(device, queue, idx, coord, &pixels);
             }
         }
-        self.write_layer_pixels(idx, device, queue, &rgba);
         self.mark_all_occupied_dirty();
         true
     }
@@ -1682,7 +1555,9 @@ impl Canvas {
         reference: FillReference,
     ) -> Vec<u8> {
         match reference {
-            FillReference::ActiveLayer => self.read_layer_pixels(self.active_layer_idx, device, queue),
+            FillReference::ActiveLayer => {
+                self.read_layer_pixels(self.active_layer_idx, device, queue)
+            }
             FillReference::ReferenceLayers => {
                 let ref_indices: Vec<usize> = self
                     .layers
@@ -1733,29 +1608,25 @@ impl Canvas {
         if active_indices.is_empty() {
             return out;
         }
-        // Alpha-over stack on CPU for the sparse occupied pixels (fast & exact for boundary detection)
-        for &li in &active_indices {
-            if self.layers[li].tiles.is_empty() {
-                continue;
-            }
-            let op = effective_opacity(&self.layers, li);
-            let layer_rgba = self.read_layer_pixels(li, device, queue);
-            for (dst, src) in out.chunks_exact_mut(4).zip(layer_rgba.chunks_exact(4)) {
-                let sa = (src[3] as f32 / 255.0) * op;
-                if sa <= 1e-4 {
+        let space = self.pixel_format.blend_space;
+        for coord in self.grid_coords() {
+            let mut stack = vec![[0.0f32; 4]; TILE_PIXELS];
+            let mut occupied = false;
+            for &li in &active_indices {
+                let Some(slot) = self.layers[li].tiles.get_slot(coord) else {
                     continue;
+                };
+                occupied = true;
+                let opacity = effective_opacity(&self.layers, li);
+                let pixels = self.slot_pixels(device, queue, slot);
+                for (below, pixel) in stack.iter_mut().zip(pixels) {
+                    *below = over(pixel.map(|c| c * opacity), *below);
                 }
-                let da = dst[3] as f32 / 255.0;
-                let out_a = sa + da * (1.0 - sa);
-                if out_a > 1e-5 {
-                    let inv = 1.0 - sa;
-                    dst[0] = ((src[0] as f32 * sa + dst[0] as f32 * da * inv) / out_a)
-                        .clamp(0.0, 255.0) as u8;
-                    dst[1] = ((src[1] as f32 * sa + dst[1] as f32 * da * inv) / out_a)
-                        .clamp(0.0, 255.0) as u8;
-                    dst[2] = ((src[2] as f32 * sa + dst[2] as f32 * da * inv) / out_a)
-                        .clamp(0.0, 255.0) as u8;
-                    dst[3] = (out_a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+            if occupied {
+                for (at, x, y) in self.tile_area(coord) {
+                    let idx = ((y * self.width + x) * 4) as usize;
+                    out[idx..idx + 4].copy_from_slice(&space.leave_u8(stack[at]));
                 }
             }
         }
@@ -1837,71 +1708,24 @@ impl Canvas {
         self.history
             .push_tiles(layer_id, snapshot, &mut self.tile_pool);
 
-        let mut layer_rgba = self.read_layer_pixels(idx, device, queue);
-        let fr = (fill_color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        let fg = (fill_color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        let fb = (fill_color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        let fa = (fill_color[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-
-        for (i, &m) in mask.iter().enumerate() {
-            if m == 0 {
-                continue;
-            }
-            let off = i * 4;
-            if alpha_lock {
-                if layer_rgba[off + 3] == 0 {
+        let space = self.pixel_format.blend_space;
+        let fill = space.enter(fill_color.map(|c| c.clamp(0.0, 1.0)));
+        let [r, g, b, _] = fill_color;
+        let opaque = space.enter([r, g, b, 1.0]);
+        for &coord in &affected_coords {
+            let mut pixels = self.layer_tile_pixels(device, queue, idx, coord);
+            for (at, x, y) in self.tile_area(coord) {
+                if mask[(y * self.width + x) as usize] == 0 {
                     continue;
                 }
-                layer_rgba[off] = fr;
-                layer_rgba[off + 1] = fg;
-                layer_rgba[off + 2] = fb;
-            } else {
-                layer_rgba[off] = fr;
-                layer_rgba[off + 1] = fg;
-                layer_rgba[off + 2] = fb;
-                layer_rgba[off + 3] = fa;
+                pixels[at] = if alpha_lock {
+                    let alpha = pixels[at][3];
+                    opaque.map(|c| c * alpha)
+                } else {
+                    fill
+                };
             }
-        }
-
-        // Upload only the affected tiles back to GPU
-        let mut tile_buf = vec![0u16; (TILE_SIZE * TILE_SIZE * 4) as usize];
-        for &coord in &affected_coords {
-            let (ox, oy) = coord.pixel_origin();
-            let copy_w = (self.width - ox).min(TILE_SIZE);
-            let copy_h = (self.height - oy).min(TILE_SIZE);
-            tile_buf.fill(0);
-            let mut non_empty = false;
-            for ly in 0..copy_h {
-                let cy = oy + ly;
-                let src_row = (cy * self.width) as usize;
-                let dst_row = (ly * TILE_SIZE) as usize;
-                for lx in 0..copy_w {
-                    let cx = ox + lx;
-                    let s_idx = (src_row + cx as usize) * 4;
-                    let a = layer_rgba[s_idx + 3];
-                    if a != 0 {
-                        non_empty = true;
-                        let f16_px = rgba8_srgb_to_f16_premul([
-                            layer_rgba[s_idx],
-                            layer_rgba[s_idx + 1],
-                            layer_rgba[s_idx + 2],
-                            a,
-                        ]);
-                        let d_idx = (dst_row + lx as usize) * 4;
-                        tile_buf[d_idx..d_idx + 4].copy_from_slice(&f16_px);
-                    }
-                }
-            }
-            if non_empty {
-                let tile = self.tile_pool.acquire_uninitialized(device);
-                self.write_tile_from_f16(queue, &tile, bytemuck::cast_slice(&tile_buf));
-                if let Some(old) = self.layers[idx].tiles.insert(coord, Arc::new(tile)) {
-                    self.tile_pool.release(old);
-                }
-            } else if let Some(old) = self.layers[idx].tiles.remove(coord) {
-                self.tile_pool.release(old);
-            }
-            self.dirty_tiles.insert(coord);
+            self.put_layer_tile(device, queue, idx, coord, &pixels);
         }
         true
     }
@@ -1912,11 +1736,7 @@ impl Canvas {
 
     /// Starts an interactive Transform Session (`Ctrl+T`) on the active raster layer
     /// (lifting only pixels inside the active selection if a selection exists).
-    pub fn begin_transform(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> bool {
+    pub fn begin_transform(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         if self.transform_session.is_some() || !self.can_paint_active_layer() {
             return false;
         }
@@ -1924,86 +1744,62 @@ impl Canvas {
         if self.layers[idx].tiles.is_empty() {
             return false;
         }
-        self.hydrate_layer(idx, device, queue);
-
-        let full_rgba = self.read_layer_pixels(idx, device, queue);
-        let w = self.width;
-        let h = self.height;
-
-        // Compute tight bounding box of non-transparent pixels (clipped to selection if active)
-        let mut min_x = w;
-        let mut min_y = h;
-        let mut max_x = 0u32;
-        let mut max_y = 0u32;
-        let mut found = false;
-
-        for y in 0..h {
-            let row = (y * w) as usize;
-            for x in 0..w {
-                let off = (row + x as usize) * 4;
-                if full_rgba[off + 3] == 0 {
-                    continue;
+        // The box around the pixels to lift, and the tiles they are in
+        let coords: Vec<TileCoord> = self.layers[idx].tiles.coords().collect();
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (self.width, self.height, 0, 0);
+        let mut base = HashMap::new();
+        for coord in coords {
+            let pixels = self.layer_tile_pixels(device, queue, idx, coord);
+            let mut lifts = false;
+            for (at, x, y) in self.tile_area(coord) {
+                if pixels[at][3] > 0.0 && self.lifts(x, y) {
+                    (min_x, min_y) = (min_x.min(x), min_y.min(y));
+                    (max_x, max_y) = (max_x.max(x + 1), max_y.max(y + 1));
+                    lifts = true;
                 }
-                if self.selection.active && !self.selection.is_selected(x, y) {
-                    continue;
-                }
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x + 1);
-                max_y = max_y.max(y + 1);
-                found = true;
+            }
+            if lifts {
+                base.insert(coord, pixels);
             }
         }
-        if !found {
+        if base.is_empty() {
             return false;
         }
 
-        let cw = max_x - min_x;
-        let ch = max_y - min_y;
-        let mut cutout_rgba = vec![0u8; (cw * ch * 4) as usize];
-        let mut base_rgba = full_rgba;
-
-        for y in min_y..max_y {
-            let src_row = (y * w) as usize;
-            let dst_row = ((y - min_y) * cw) as usize;
-            for x in min_x..max_x {
-                if self.selection.active && !self.selection.is_selected(x, y) {
-                    continue;
+        let (cutout_w, cutout_h) = (max_x - min_x, max_y - min_y);
+        let mut cutout = vec![[0.0f32; 4]; (cutout_w * cutout_h) as usize];
+        for (&coord, pixels) in &mut base {
+            for (at, x, y) in self.tile_area(coord) {
+                if pixels[at][3] > 0.0 && self.lifts(x, y) {
+                    let to = (y - min_y) * cutout_w + (x - min_x);
+                    cutout[to as usize] = std::mem::take(&mut pixels[at]);
                 }
-                let s_off = (src_row + x as usize) * 4;
-                let d_off = (dst_row + (x - min_x) as usize) * 4;
-                cutout_rgba[d_off..d_off + 4].copy_from_slice(&base_rgba[s_off..s_off + 4]);
-                // Lift out of base layer
-                base_rgba[s_off..s_off + 4].fill(0);
             }
         }
 
-        // Snapshot EVERY tile coord in the canvas grid so undo/cancel restores cleanly
-        let tiles_x = self.width.div_ceil(TILE_SIZE);
-        let tiles_y = self.height.div_ceil(TILE_SIZE);
-        let mut all_coords = Vec::with_capacity((tiles_x * tiles_y) as usize);
-        for ty in 0..tiles_y {
-            for tx in 0..tiles_x {
-                all_coords.push(TileCoord::new(tx, ty));
-            }
-        }
-        let original_tiles = self.layers[idx].tiles.snapshot_tiles(&all_coords);
-
+        // Every tile of the grid, so undo and cancel also clear new ones
+        let original_tiles = self.layers[idx].tiles.snapshot_tiles(&self.grid_coords());
         self.transform_session = Some(TransformSession {
             layer_index: idx,
             layer_id: self.layers[idx].id,
             original_tiles,
-            base_rgba,
-            cutout_rgba,
+            base,
+            cutout,
             cutout_x: min_x,
             cutout_y: min_y,
-            cutout_w: cw,
-            cutout_h: ch,
-            canvas_w: w,
-            canvas_h: h,
+            cutout_w,
+            cutout_h,
+            canvas_w: self.width,
+            canvas_h: self.height,
             params: TransformParams::default(),
+            shown: HashSet::new(),
         });
         true
+    }
+
+    /// Whether an edit of the active layer takes the pixel at `(x, y)`.
+    fn lifts(&self, x: u32, y: u32) -> bool {
+        !self.selection.active || self.selection.is_selected(x, y)
     }
 
     /// Updates live transform parameters and renders the bilinear preview onto the target layer.
@@ -2013,14 +1809,32 @@ impl Canvas {
         queue: &wgpu::Queue,
         params: TransformParams,
     ) -> bool {
-        let Some(session) = self.transform_session.as_mut() else {
+        let Some(mut session) = self.transform_session.take() else {
             return false;
         };
         session.params = params;
-        let layer_idx = session.layer_index;
-        let rendered = session.render_composite_rgba();
-        self.write_layer_pixels(layer_idx, device, queue, &rendered);
-        self.mark_all_occupied_dirty();
+        let landing: HashSet<TileCoord> = session.landing_tiles().into_iter().collect();
+        let mut affected = std::mem::take(&mut session.shown);
+        affected.extend(&landing);
+        affected.extend(session.base.keys());
+        let original: HashMap<TileCoord, &TileSlot> = session
+            .original_tiles
+            .iter()
+            .filter_map(|(coord, slot)| Some((*coord, slot.as_ref()?)))
+            .collect();
+        for coord in affected {
+            let mut pixels = match (session.base.get(&coord), original.get(&coord)) {
+                (Some(base), _) => base.clone(),
+                (None, Some(slot)) => self.slot_pixels(device, queue, slot),
+                (None, None) => vec![[0.0; 4]; TILE_PIXELS],
+            };
+            if landing.contains(&coord) {
+                session.render_onto(coord, &mut pixels);
+            }
+            self.put_layer_tile(device, queue, session.layer_index, coord, &pixels);
+        }
+        session.shown = landing;
+        self.transform_session = Some(session);
         true
     }
 
@@ -2029,8 +1843,11 @@ impl Canvas {
         let Some(session) = self.transform_session.take() else {
             return false;
         };
-        self.history
-            .push_tiles(session.layer_id, session.original_tiles, &mut self.tile_pool);
+        self.history.push_tiles(
+            session.layer_id,
+            session.original_tiles,
+            &mut self.tile_pool,
+        );
         self.mark_all_occupied_dirty();
         true
     }
@@ -2157,8 +1974,11 @@ impl Canvas {
         let Some(session) = self.filter_session.take() else {
             return false;
         };
-        self.history
-            .push_tiles(session.layer_id, session.original_snapshot, &mut self.tile_pool);
+        self.history.push_tiles(
+            session.layer_id,
+            session.original_snapshot,
+            &mut self.tile_pool,
+        );
         self.dirty_tiles.extend(session.target_coords);
         true
     }
@@ -2254,12 +2074,7 @@ impl Canvas {
         let h_f = self.height as f32;
 
         // Compute tile coordinates covering the primary shape and all symmetry copies
-        let corners = [
-            lo,
-            Vec2::new(hi.x, lo.y),
-            hi,
-            Vec2::new(lo.x, hi.y),
-        ];
+        let corners = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)];
         let mut affected_set = HashSet::new();
         let sym = self.guides.symmetry;
         if sym.is_active() {
@@ -2325,103 +2140,62 @@ impl Canvas {
             .push_tiles(layer_id, snapshot, &mut self.tile_pool);
 
         let src_a_base = brush_settings.color[3].clamp(0.0, 1.0);
-        let src_lin = [
-            srgb_to_linear(brush_settings.color[0]),
-            srgb_to_linear(brush_settings.color[1]),
-            srgb_to_linear(brush_settings.color[2]),
-        ];
+        let [r, g, b, _] = brush_settings.color;
+        let paint = self.pixel_format.blend_space.enter([r, g, b, 1.0]);
 
         for &coord in &affected_coords {
-            let (ox, oy) = coord.pixel_origin();
-            let copy_w = self.width.saturating_sub(ox).min(TILE_SIZE);
-            let copy_h = self.height.saturating_sub(oy).min(TILE_SIZE);
-
-            let mut tile_px = if let Some(existing) = self.layers[idx].tiles.get(coord) {
-                self.read_tile_f16(existing.as_ref(), device, queue)
-            } else {
-                vec![[0u16; 4]; (TILE_SIZE * TILE_SIZE) as usize]
-            };
-
+            let mut tile_px = self.layer_tile_pixels(device, queue, idx, coord);
             let mut modified = false;
-            for ly in 0..copy_h {
-                let cy = oy + ly;
-                let row_off = (ly * TILE_SIZE) as usize;
-                for lx in 0..copy_w {
-                    let cx = ox + lx;
-                    if self.selection.active && !self.selection.is_selected(cx, cy) {
-                        continue;
-                    }
-                    let pt = Vec2::new(cx as f32 + 0.5, cy as f32 + 0.5);
-                    let mut min_sd = f32::MAX;
-                    for q_pt in sym.inverse_points(pt, w_f, h_f) {
-                        let sd = match kind {
-                            ShapeKind::Rect => {
-                                let q = (q_pt - center).abs() - half_ext;
-                                q.max(Vec2::ZERO).length() + q.x.max(q.y).min(0.0)
-                            }
-                            ShapeKind::Ellipse => {
-                                let np = (q_pt - center) / half_ext;
-                                let k0 = np.length();
-                                let k1 = (np / half_ext).length();
-                                if k0 > 1e-4 {
-                                    k0 * (k0 - 1.0) / k1.max(1e-5)
-                                } else {
-                                    -half_ext.x.min(half_ext.y)
-                                }
-                            }
-                            ShapeKind::Line => f32::MAX,
-                        };
-                        min_sd = min_sd.min(sd);
-                    }
-
-                    let cov = (0.5 - min_sd).clamp(0.0, 1.0);
-                    if cov <= 0.001 {
-                        continue;
-                    }
-
-                    let eff_a = cov * src_a_base;
-                    let cell = &mut tile_px[row_off + lx as usize];
-                    let dr = f16_to_f32(cell[0]);
-                    let dg = f16_to_f32(cell[1]);
-                    let db = f16_to_f32(cell[2]);
-                    let da = f16_to_f32(cell[3]).clamp(0.0, 1.0);
-
-                    let (nr, ng, nb, na) = if erase {
-                        let keep = 1.0 - eff_a;
-                        (dr * keep, dg * keep, db * keep, da * keep)
-                    } else if alpha_lock {
-                        if da <= 1e-5 {
-                            continue;
-                        }
-                        let inv = 1.0 - eff_a;
-                        (
-                            src_lin[0] * eff_a * da + dr * inv,
-                            src_lin[1] * eff_a * da + dg * inv,
-                            src_lin[2] * eff_a * da + db * inv,
-                            da,
-                        )
-                    } else {
-                        let inv = 1.0 - eff_a;
-                        (
-                            src_lin[0] * eff_a + dr * inv,
-                            src_lin[1] * eff_a + dg * inv,
-                            src_lin[2] * eff_a + db * inv,
-                            eff_a + da * inv,
-                        )
-                    };
-
-                    *cell = [f32_to_f16(nr), f32_to_f16(ng), f32_to_f16(nb), f32_to_f16(na)];
-                    modified = true;
+            for (at, cx, cy) in self.tile_area(coord) {
+                if !self.lifts(cx, cy) {
+                    continue;
                 }
+                let pt = Vec2::new(cx as f32 + 0.5, cy as f32 + 0.5);
+                let mut min_sd = f32::MAX;
+                for q_pt in sym.inverse_points(pt, w_f, h_f) {
+                    let sd = match kind {
+                        ShapeKind::Rect => {
+                            let q = (q_pt - center).abs() - half_ext;
+                            q.max(Vec2::ZERO).length() + q.x.max(q.y).min(0.0)
+                        }
+                        ShapeKind::Ellipse => {
+                            let np = (q_pt - center) / half_ext;
+                            let k0 = np.length();
+                            let k1 = (np / half_ext).length();
+                            if k0 > 1e-4 {
+                                k0 * (k0 - 1.0) / k1.max(1e-5)
+                            } else {
+                                -half_ext.x.min(half_ext.y)
+                            }
+                        }
+                        ShapeKind::Line => f32::MAX,
+                    };
+                    min_sd = min_sd.min(sd);
+                }
+
+                let cov = (0.5 - min_sd).clamp(0.0, 1.0);
+                if cov <= 0.001 {
+                    continue;
+                }
+
+                let eff_a = cov * src_a_base;
+                let below = tile_px[at];
+                tile_px[at] = if erase {
+                    below.map(|c| c * (1.0 - eff_a))
+                } else if alpha_lock {
+                    if below[3] <= 1e-5 {
+                        continue;
+                    }
+                    let paint = paint.map(|c| c * below[3]);
+                    std::array::from_fn(|c| paint[c] * eff_a + below[c] * (1.0 - eff_a))
+                } else {
+                    over(paint.map(|c| c * eff_a), below)
+                };
+                modified = true;
             }
 
             if modified {
-                let new_tile = self.tile_pool.acquire_uninitialized(device);
-                self.write_tile_from_f16(queue, &new_tile, &tile_px);
-                if let Some(old) = self.layers[idx].tiles.insert(coord, Arc::new(new_tile)) {
-                    self.tile_pool.release(old);
-                }
-                self.dirty_tiles.insert(coord);
+                self.put_layer_tile(device, queue, idx, coord, &tile_px);
             }
         }
         true
@@ -2431,7 +2205,9 @@ impl Canvas {
     // Phase 6: Document Reset & Lossless 16-bit Tile Serialization Helpers
     // -------------------------------------------------------------------------
 
-    /// Resets the canvas to a fresh blank document of `(width, height)` at `dpi` with `background`.
+    /// Resets the canvas to a fresh blank document of `(width, height)` at `dpi` with `background`,
+    /// its colors mixed and stored as `pixel_format` says.
+    #[allow(clippy::too_many_arguments)]
     pub fn reset_document(
         &mut self,
         device: &wgpu::Device,
@@ -2440,6 +2216,7 @@ impl Canvas {
         height: u32,
         dpi: u32,
         background: CanvasBackground,
+        pixel_format: PixelFormat,
     ) {
         let w = width.clamp(16, 8192);
         let h = height.clamp(16, 8192);
@@ -2454,6 +2231,14 @@ impl Canvas {
         }
         self.composite_tiles.clear_into_pool(&mut self.tile_pool);
         self.dirty_tiles.clear();
+        if self.pixel_format != pixel_format {
+            self.pixel_format = pixel_format;
+            self.tile_pool = TilePool::new(64, texture_format(pixel_format));
+            self.dab_pipeline = DabPipeline::new(device, pixel_format);
+            self.composite_pipeline =
+                CompositePipeline::new(device, pixel_format, self.display_format);
+            self.filter_pipeline = FilterPipeline::new(device, pixel_format);
+        }
 
         self.width = w;
         self.height = h;
@@ -2462,7 +2247,7 @@ impl Canvas {
         self.layers.push(Layer::new(1, "Layer 1".into()));
         self.active_layer_idx = 0;
         self.next_layer_id = 2;
-        self.smudge_engine = ColorSmudgeEngine::new(w, h);
+        self.smudge_engine = ColorSmudgeEngine::new(w, h, self.pixel_format.blend_space);
         self.selection = SelectionMask::new(w, h);
         self.sync_selection_gpu(device, queue);
 
@@ -2472,47 +2257,14 @@ impl Canvas {
         self.transform.fit_to_viewport();
     }
 
-    /// Resets the canvas to a fresh blank document with an explicit [`CanvasColorDepth`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn reset_document_with_depth(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        dpi: u32,
-        background: CanvasBackground,
-        color_depth: CanvasColorDepth,
-    ) {
-        if self.color_depth != color_depth {
-            self.history.clear(&mut self.tile_pool);
-            self.scratch.clear(&mut self.tile_pool);
-            self.composite_tiles.clear_into_pool(&mut self.tile_pool);
-            for mut l in self.layers.drain(..) {
-                l.clear(&mut self.tile_pool);
-            }
-            self.tile_pool.shrink_to(0);
-
-            let tile_format = color_depth.wgpu_format();
-            self.color_depth = color_depth;
-            self.format = tile_format;
-            self.tile_pool = TilePool::new(64, tile_format);
-            self.dab_pipeline = DabPipeline::new(device, tile_format);
-            self.composite_pipeline =
-                CompositePipeline::new(device, tile_format, self.display_format);
-            self.filter_pipeline = FilterPipeline::new(device, tile_format);
-        }
-        self.reset_document(device, queue, width, height, dpi, background);
-    }
-
-    /// Reads raw tile bytes (`256 × 256 × bpp`) from one GPU tile for `.laminis` v2 archival.
+    /// Reads raw tile bytes (`256 × 256 × bpp`) from one GPU tile for archives.
     pub fn read_tile_raw(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         tile: &TileTexture,
     ) -> Vec<u8> {
-        Self::read_tile_raw_with_depth(self.color_depth, device, queue, tile)
+        Self::read_tile_bytes(self.pixel_format, device, queue, tile)
     }
 
     /// Reads raw tile bytes from any [`TileSlot`] (GPU, Solid, or Compressed) without forcing a GPU upload.
@@ -2524,51 +2276,19 @@ impl Canvas {
     ) -> Vec<u8> {
         match slot {
             TileSlot::Gpu(t) => self.read_tile_raw(device, queue, t.as_ref()),
-            TileSlot::Compressed(comp) => {
-                decompress_tile_raw(comp).unwrap_or_else(|| vec![0u8; self.color_depth.tile_byte_size()])
-            }
-            TileSlot::Solid(color) => {
-                let n = (TILE_SIZE * TILE_SIZE) as usize;
-                match self.color_depth {
-                    CanvasColorDepth::Rgba8 => {
-                        let px = [
-                            (color[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                            (color[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                            (color[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                            (color[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                        ];
-                        let mut out = Vec::with_capacity(n * 4);
-                        for _ in 0..n {
-                            out.extend_from_slice(&px);
-                        }
-                        out
-                    }
-                    CanvasColorDepth::Rgba16Float => {
-                        let px = [
-                            f32_to_f16(color[0]),
-                            f32_to_f16(color[1]),
-                            f32_to_f16(color[2]),
-                            f32_to_f16(color[3]),
-                        ];
-                        let raw_px: &[u8] = bytemuck::bytes_of(&px);
-                        let mut out = Vec::with_capacity(n * 8);
-                        for _ in 0..n {
-                            out.extend_from_slice(raw_px);
-                        }
-                        out
-                    }
-                }
-            }
+            TileSlot::Compressed(comp) => decompress_tile_raw(comp)
+                .unwrap_or_else(|| vec![0u8; tile_byte_size(self.pixel_format)]),
+            TileSlot::Solid(color) => self.pixel_format.encode(&vec![*color; TILE_PIXELS]),
         }
     }
 
-    fn read_tile_raw_with_depth(
-        color_depth: CanvasColorDepth,
+    fn read_tile_bytes(
+        format: PixelFormat,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         tile: &TileTexture,
     ) -> Vec<u8> {
-        let bytes_per_row = color_depth.bytes_per_row();
+        let bytes_per_row = TILE_SIZE * format.bytes_per_pixel() as u32;
         let byte_size = (bytes_per_row * TILE_SIZE) as u64;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Tile Raw Readback Buffer"),
@@ -2619,16 +2339,6 @@ impl Canvas {
         out
     }
 
-    /// Reads raw `Rgba16Float` bytes from one GPU tile (alias for [`Self::read_tile_raw`]).
-    pub fn read_tile_raw_f16(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        tile: &TileTexture,
-    ) -> Vec<u8> {
-        self.read_tile_raw(device, queue, tile)
-    }
-
     /// Uploads raw tile bytes (`256 × 256 × bpp`) directly into `layer_idx` at `coord`.
     pub fn write_tile_raw(
         &mut self,
@@ -2638,47 +2348,15 @@ impl Canvas {
         coord: TileCoord,
         raw_bytes: &[u8],
     ) {
-        let bytes_per_row = self.color_depth.bytes_per_row();
-        let expected = self.color_depth.tile_byte_size();
-        if layer_idx >= self.layers.len() || raw_bytes.len() != expected {
+        if layer_idx >= self.layers.len() || raw_bytes.len() != tile_byte_size(self.pixel_format) {
             return;
         }
         let tile = self.tile_pool.acquire_uninitialized(device);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tile.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            raw_bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(TILE_SIZE),
-            },
-            wgpu::Extent3d {
-                width: TILE_SIZE,
-                height: TILE_SIZE,
-                depth_or_array_layers: 1,
-            },
-        );
+        tile.upload(queue, self.pixel_format, raw_bytes);
         if let Some(old) = self.layers[layer_idx].tiles.insert(coord, Arc::new(tile)) {
             self.tile_pool.release(old);
         }
         self.dirty_tiles.insert(coord);
-    }
-
-    /// Uploads raw `Rgba16Float` tile bytes directly into `layer_idx` at `coord` (alias for [`Self::write_tile_raw`]).
-    pub fn write_tile_raw_f16(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layer_idx: usize,
-        coord: TileCoord,
-        raw_bytes: &[u8],
-    ) {
-        self.write_tile_raw(device, queue, layer_idx, coord, raw_bytes);
     }
 
     /// Imports an RGBA8 image into a brand-new raster layer centered on the canvas.

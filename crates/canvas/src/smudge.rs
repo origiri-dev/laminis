@@ -1,4 +1,5 @@
 use laminis_brush::DabInstance;
+use laminis_color::{BlendSpace, PixelFormat, Precision, over};
 
 /// Canvas color pickup and wet paint smearing engine inspired by Krita's Color Smudge paintop.
 ///
@@ -11,31 +12,38 @@ use laminis_brush::DabInstance;
 pub struct ColorSmudgeEngine {
     pub width: u32,
     pub height: u32,
+    /// 8 bits per channel are enough here, in the document's blend space.
+    format: PixelFormat,
     pixels: Vec<u8>,
 }
 
 impl ColorSmudgeEngine {
     /// Creates a new smudge engine initialized with a clean white canvas.
-    pub fn new(width: u32, height: u32) -> Self {
-        let size = (width as usize) * (height as usize) * 4;
-        let pixels = vec![255u8; size];
-        // Set alpha to 255 (opaque white)
-        Self {
+    pub fn new(width: u32, height: u32, blend_space: BlendSpace) -> Self {
+        let mut engine = Self {
             width,
             height,
-            pixels,
+            format: PixelFormat::new(blend_space, Precision::U8),
+            pixels: vec![0; (width as usize) * (height as usize) * 4],
+        };
+        engine.reset_with_color([255; 4]);
+        engine
+    }
+
+    /// Resets the shadow buffer to a uniform straight sRGB color.
+    pub fn reset_with_color(&mut self, color: [u8; 4]) {
+        let stored = self.format.encode(&[self.format.blend_space.enter_u8(color)]);
+        for pixel in self.pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&stored);
         }
     }
 
-    /// Resets the shadow buffer to a uniform fill color (e.g. `[255, 255, 255, 255]` or `[0, 0, 0, 0]`).
-    pub fn reset_with_color(&mut self, color: [u8; 4]) {
-        for chunk in self.pixels.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&color);
-        }
+    fn pixel(&self, index: usize) -> [f32; 4] {
+        self.format.decode(&self.pixels[index..index + 4])[0]
     }
 
     /// Samples color from the shadow buffer at `(cx, cy)` across `radius`.
-    /// Returns straight RGBA in `[0.0, 1.0]`.
+    /// Returns a working value (premultiplied, in the blend space).
     pub fn sample_color(&self, cx: f32, cy: f32, radius: f32) -> [f32; 4] {
         if self.width == 0 || self.height == 0 {
             return [0.0, 0.0, 0.0, 0.0];
@@ -50,41 +58,18 @@ impl ColorSmudgeEngine {
             (0.0, r * 0.5, 1.0),
         ];
 
-        let mut acc_r = 0.0;
-        let mut acc_g = 0.0;
-        let mut acc_b = 0.0;
-        let mut acc_a = 0.0;
-        let mut total_weight = 0.0;
-
+        let mut sum = [0.0f32; 4];
+        let mut total = 0.0;
         for (dx, dy, weight) in offsets {
             let px = (cx + dx).round().clamp(0.0, (self.width - 1) as f32) as u32;
             let py = (cy + dy).round().clamp(0.0, (self.height - 1) as f32) as u32;
-            let idx = ((py * self.width + px) as usize) * 4;
-
-            if idx + 3 < self.pixels.len() {
-                let r_val = self.pixels[idx] as f32 / 255.0;
-                let g_val = self.pixels[idx + 1] as f32 / 255.0;
-                let b_val = self.pixels[idx + 2] as f32 / 255.0;
-                let a_val = self.pixels[idx + 3] as f32 / 255.0;
-
-                acc_r += r_val * weight;
-                acc_g += g_val * weight;
-                acc_b += b_val * weight;
-                acc_a += a_val * weight;
-                total_weight += weight;
+            let pixel = self.pixel(((py * self.width + px) as usize) * 4);
+            for (sum, value) in sum.iter_mut().zip(pixel) {
+                *sum += value * weight;
             }
+            total += weight;
         }
-
-        if total_weight > 1e-4 {
-            [
-                acc_r / total_weight,
-                acc_g / total_weight,
-                acc_b / total_weight,
-                acc_a / total_weight,
-            ]
-        } else {
-            [0.0, 0.0, 0.0, 0.0]
-        }
+        sum.map(|c| c / total)
     }
 
     /// Blends the dab's color against the canvas color under the dab,
@@ -101,21 +86,19 @@ impl ColorSmudgeEngine {
             );
 
             if canvas_col[3] > 0.01 {
-                // Krita color rate mixing formula:
+                // Krita's color rate, on straight colors in the blend space:
                 // C_out = C_brush * color_rate + C_canvas * (1 - color_rate)
-                let mixed_r = dab.color[0] * color_r + canvas_col[0] * (1.0 - color_r);
-                let mixed_g = dab.color[1] * color_r + canvas_col[1] * (1.0 - color_r);
-                let mixed_b = dab.color[2] * color_r + canvas_col[2] * (1.0 - color_r);
+                let space = self.format.blend_space;
+                let [r, g, b, a] = dab.color;
+                let brush = space.from_srgb([r, g, b]);
+                let mixed = std::array::from_fn(|c| {
+                    brush[c] * color_r + canvas_col[c] / canvas_col[3] * (1.0 - color_r)
+                });
+                let [r, g, b] = space.to_srgb(mixed).map(|c| c.clamp(0.0, 1.0));
 
                 // Smudge rate modulates deposition opacity
-                let mixed_a = dab.color[3] * (1.0 - smudge * (1.0 - canvas_col[3]).max(0.0));
-
-                dab.color = [
-                    mixed_r.clamp(0.0, 1.0),
-                    mixed_g.clamp(0.0, 1.0),
-                    mixed_b.clamp(0.0, 1.0),
-                    mixed_a.clamp(0.0, 1.0),
-                ];
+                let a = a * (1.0 - smudge * (1.0 - canvas_col[3]).max(0.0));
+                dab.color = [r, g, b, a.clamp(0.0, 1.0)];
             }
         }
 
@@ -138,10 +121,9 @@ impl ColorSmudgeEngine {
         let min_y = (cy - rad).floor().max(0.0) as u32;
         let max_y = (cy + rad).ceil().min((self.height - 1) as f32) as u32;
 
-        let dab_r = (dab.color[0] * 255.0).clamp(0.0, 255.0);
-        let dab_g = (dab.color[1] * 255.0).clamp(0.0, 255.0);
-        let dab_b = (dab.color[2] * 255.0).clamp(0.0, 255.0);
-        let dab_alpha = dab.color[3].clamp(0.0, 1.0);
+        let [r, g, b, dab_alpha] = dab.color;
+        let dab_alpha = dab_alpha.clamp(0.0, 1.0);
+        let paint = self.format.blend_space.enter([r, g, b, 1.0]);
 
         let inv_rad = 1.0 / rad;
         let hardness = dab.hardness.clamp(0.0, 1.0);
@@ -166,23 +148,9 @@ impl ColorSmudgeEngine {
                     let src_a = (dab_alpha * falloff).clamp(0.0, 1.0);
                     if src_a > 0.005 {
                         let idx = (row_offset + px as usize) * 4;
-                        let dst_r = self.pixels[idx] as f32;
-                        let dst_g = self.pixels[idx + 1] as f32;
-                        let dst_b = self.pixels[idx + 2] as f32;
-                        let dst_a = self.pixels[idx + 3] as f32 / 255.0;
-
-                        // Standard Over blending
-                        let out_a = src_a + dst_a * (1.0 - src_a);
-                        if out_a > 1e-4 {
-                            let out_r = (dab_r * src_a + dst_r * dst_a * (1.0 - src_a)) / out_a;
-                            let out_g = (dab_g * src_a + dst_g * dst_a * (1.0 - src_a)) / out_a;
-                            let out_b = (dab_b * src_a + dst_b * dst_a * (1.0 - src_a)) / out_a;
-
-                            self.pixels[idx] = out_r.clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 1] = out_g.clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 2] = out_b.clamp(0.0, 255.0) as u8;
-                            self.pixels[idx + 3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
-                        }
+                        let mixed = over(paint.map(|c| c * src_a), self.pixel(idx));
+                        let stored = self.format.encode(&[mixed]);
+                        self.pixels[idx..idx + 4].copy_from_slice(&stored);
                     }
                 }
             }
@@ -196,7 +164,7 @@ mod tests {
 
     #[test]
     fn test_smudge_color_pickup_mixing() {
-        let mut engine = ColorSmudgeEngine::new(100, 100);
+        let mut engine = ColorSmudgeEngine::new(100, 100, BlendSpace::Srgb);
         // Fill canvas with pure Red: [255, 0, 0, 255]
         engine.reset_with_color([255, 0, 0, 255]);
 
@@ -224,7 +192,7 @@ mod tests {
 
     #[test]
     fn test_smudge_pure_blender() {
-        let mut engine = ColorSmudgeEngine::new(100, 100);
+        let mut engine = ColorSmudgeEngine::new(100, 100, BlendSpace::Srgb);
         // Fill canvas with Green: [0, 255, 0, 255]
         engine.reset_with_color([0, 255, 0, 255]);
 

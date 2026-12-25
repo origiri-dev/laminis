@@ -1,4 +1,5 @@
-// GPU 16-bit Rgba16Float tile filter & color adjustment shader.
+// GPU tile filter & color adjustment shader. Blurs work on working values, color
+// adjustments on sRGB, whichever space the document blends in.
 // Supports pointwise perceptual sRGB adjustments (HSL, Brightness/Contrast, Levels,
 // Invert, Grayscale) and seamless padded 320x320 separable Gaussian Blur & Unsharp Mask.
 
@@ -44,30 +45,6 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOutput {
     out.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
     out.uv = uv;
     return out;
-}
-
-fn lin_to_srgb_ch(c: f32) -> f32 {
-    let x = clamp(c, 0.0, 1.0);
-    if (x <= 0.0031308) {
-        return x * 12.92;
-    }
-    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
-}
-
-fn srgb_to_lin_ch(c: f32) -> f32 {
-    let x = clamp(c, 0.0, 1.0);
-    if (x <= 0.04045) {
-        return x / 12.92;
-    }
-    return pow((x + 0.055) / 1.055, 2.4);
-}
-
-fn lin_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(lin_to_srgb_ch(rgb.r), lin_to_srgb_ch(rgb.g), lin_to_srgb_ch(rgb.b));
-}
-
-fn srgb_to_lin(rgb: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(srgb_to_lin_ch(rgb.r), srgb_to_lin_ch(rgb.g), srgb_to_lin_ch(rgb.b));
 }
 
 fn rgb_to_hsl(c: vec3<f32>) -> vec3<f32> {
@@ -187,43 +164,43 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return orig;
     }
 
-    let lin_rgb = orig.rgb / max(a, 1e-5);
-    var out_lin = lin_rgb;
+    let rgb = orig.rgb / max(a, 1e-5);
+    var out = rgb;
 
     if (u_flt.mode == 0u) {
         // Hue / Saturation / Lightness (p0 = hue_deg/360, p1 = sat_delta, p2 = light_delta)
-        let srgb = lin_to_srgb(lin_rgb);
+        let srgb = to_srgb(rgb);
         var hsl = rgb_to_hsl(srgb);
         hsl.x = fract(hsl.x + u_flt.p0 + 1.0);
         hsl.y = clamp(hsl.y + u_flt.p1, 0.0, 1.0);
         hsl.z = clamp(hsl.z + u_flt.p2, 0.0, 1.0);
-        out_lin = srgb_to_lin(hsl_to_rgb(hsl));
+        out = from_srgb(hsl_to_rgb(hsl));
     } else if (u_flt.mode == 1u) {
         // Brightness / Contrast (p0 = brightness [-1..1], p1 = contrast [-1..1])
-        var srgb = lin_to_srgb(lin_rgb);
+        var srgb = to_srgb(rgb);
         srgb = srgb + vec3<f32>(u_flt.p0 * 0.5);
         let factor = (1.0 + u_flt.p1) / max(1.0 - u_flt.p1 * 0.9, 0.05);
         srgb = (srgb - vec3<f32>(0.5)) * factor + vec3<f32>(0.5);
-        out_lin = srgb_to_lin(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+        out = from_srgb(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     } else if (u_flt.mode == 2u) {
         // Levels / Gamma (p0 = in_black, p1 = in_white, p2 = gamma)
-        var srgb = lin_to_srgb(lin_rgb);
+        var srgb = to_srgb(rgb);
         let span = max(u_flt.p1 - u_flt.p0, 0.01);
         srgb = clamp((srgb - vec3<f32>(u_flt.p0)) / span, vec3<f32>(0.0), vec3<f32>(1.0));
         let inv_gamma = 1.0 / clamp(u_flt.p2, 0.1, 5.0);
         srgb = pow(srgb, vec3<f32>(inv_gamma));
-        out_lin = srgb_to_lin(srgb);
+        out = from_srgb(srgb);
     } else if (u_flt.mode == 5u) {
         // Invert Colors (perceptual sRGB)
-        let srgb = vec3<f32>(1.0) - lin_to_srgb(lin_rgb);
-        out_lin = srgb_to_lin(srgb);
+        let srgb = vec3<f32>(1.0) - to_srgb(rgb);
+        out = from_srgb(srgb);
     } else if (u_flt.mode == 6u) {
         // Rec.709 Grayscale (physically accurate linear luminance)
-        let luma = dot(lin_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        out_lin = vec3<f32>(luma);
+        let luma = dot(to_linear(rgb), vec3<f32>(0.2126, 0.7152, 0.0722));
+        out = from_linear(vec3<f32>(luma));
     }
 
-    let filtered = vec4<f32>(max(out_lin, vec3<f32>(0.0)) * a, a);
+    let filtered = vec4<f32>(max(out, vec3<f32>(0.0)) * a, a);
     if (u_flt.sel_active != 0u) {
         return mix(orig, filtered, sel_mask);
     }

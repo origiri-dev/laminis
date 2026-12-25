@@ -1,126 +1,8 @@
 //! Sparse-tile raster & folder layer definitions, attributes, and 14 W3C blend modes.
 
+use laminis_color::BlendMode;
+
 use crate::tile::{SparseTileGrid, TilePool};
-
-/// Layer blend modes for GPU linear premultiplied compositing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum BlendMode {
-    #[default]
-    Normal,
-    Multiply,
-    Screen,
-    Overlay,
-    Darken,
-    Lighten,
-    ColorDodge,
-    ColorBurn,
-    HardLight,
-    SoftLight,
-    Difference,
-    Exclusion,
-    Add,
-    Subtract,
-}
-
-impl BlendMode {
-    pub const ALL: [BlendMode; 14] = [
-        BlendMode::Normal,
-        BlendMode::Multiply,
-        BlendMode::Screen,
-        BlendMode::Overlay,
-        BlendMode::Darken,
-        BlendMode::Lighten,
-        BlendMode::ColorDodge,
-        BlendMode::ColorBurn,
-        BlendMode::HardLight,
-        BlendMode::SoftLight,
-        BlendMode::Difference,
-        BlendMode::Exclusion,
-        BlendMode::Add,
-        BlendMode::Subtract,
-    ];
-
-    pub fn to_u32(&self) -> u32 {
-        match self {
-            Self::Normal => 0,
-            Self::Multiply => 1,
-            Self::Screen => 2,
-            Self::Overlay => 3,
-            Self::Darken => 4,
-            Self::Lighten => 5,
-            Self::ColorDodge => 6,
-            Self::ColorBurn => 7,
-            Self::HardLight => 8,
-            Self::SoftLight => 9,
-            Self::Difference => 10,
-            Self::Exclusion => 11,
-            Self::Add => 12,
-            Self::Subtract => 13,
-        }
-    }
-
-    pub fn from_u32(val: u32) -> Self {
-        match val {
-            1 => Self::Multiply,
-            2 => Self::Screen,
-            3 => Self::Overlay,
-            4 => Self::Darken,
-            5 => Self::Lighten,
-            6 => Self::ColorDodge,
-            7 => Self::ColorBurn,
-            8 => Self::HardLight,
-            9 => Self::SoftLight,
-            10 => Self::Difference,
-            11 => Self::Exclusion,
-            12 => Self::Add,
-            13 => Self::Subtract,
-            _ => Self::Normal,
-        }
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Normal => "Normal",
-            Self::Multiply => "Multiply",
-            Self::Screen => "Screen",
-            Self::Overlay => "Overlay",
-            Self::Darken => "Darken",
-            Self::Lighten => "Lighten",
-            Self::ColorDodge => "Color Dodge",
-            Self::ColorBurn => "Color Burn",
-            Self::HardLight => "Hard Light",
-            Self::SoftLight => "Soft Light",
-            Self::Difference => "Difference",
-            Self::Exclusion => "Exclusion",
-            Self::Add => "Add (Glow)",
-            Self::Subtract => "Subtract",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Self {
-        match name {
-            "Multiply" => Self::Multiply,
-            "Screen" => Self::Screen,
-            "Overlay" => Self::Overlay,
-            "Darken" => Self::Darken,
-            "Lighten" => Self::Lighten,
-            "Color Dodge" | "ColorDodge" => Self::ColorDodge,
-            "Color Burn" | "ColorBurn" => Self::ColorBurn,
-            "Hard Light" | "HardLight" => Self::HardLight,
-            "Soft Light" | "SoftLight" => Self::SoftLight,
-            "Difference" => Self::Difference,
-            "Exclusion" => Self::Exclusion,
-            "Add" | "Add (Glow)" => Self::Add,
-            "Subtract" => Self::Subtract,
-            _ => Self::Normal,
-        }
-    }
-
-    pub fn next(&self) -> Self {
-        let idx = Self::ALL.iter().position(|m| m == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
-    }
-}
 
 /// Distinguishes a paintable raster layer from an organizational folder group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,7 +33,7 @@ pub struct LayerMetadata {
     pub locked: bool,
 }
 
-/// A single raster or folder layer backed by sparse `256 × 256` `Rgba16Float` GPU tiles.
+/// A single raster or folder layer backed by sparse `256 × 256` GPU tiles.
 ///
 /// Unpainted tiles and folder nodes occupy zero GPU memory.
 pub struct Layer {
@@ -378,17 +260,6 @@ pub fn find_clip_base_index(layers: &[Layer], index: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_blend_mode_roundtrip() {
-        assert_eq!(BlendMode::ALL.len(), 14);
-        for mode in BlendMode::ALL {
-            let s = mode.name();
-            assert_eq!(BlendMode::from_name(s), mode);
-            let id = mode.to_u32();
-            assert_eq!(BlendMode::from_u32(id), mode);
-        }
-    }
 
     #[test]
     fn test_folder_visibility_opacity_and_clipping_helpers() {

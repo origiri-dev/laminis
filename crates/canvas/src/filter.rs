@@ -1,4 +1,4 @@
-//! GPU 16-bit (`Rgba16Float`) tile-shader filters & color adjustments with
+//! GPU tile-shader filters & color adjustments with
 //! seamless `320 × 320` padded separable Gaussian Blur / Unsharp Mask and
 //! zero-copy CoW non-destructive preview sessions.
 
@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::tile::{TILE_SIZE, TileCoord, TilePool, TileSlot, TileTexture};
+use laminis_color::{COLOR_WGSL, PixelFormat};
+
+use crate::tile::{TILE_SIZE, TileCoord, TilePool, TileSlot, TileTexture, blend_constant, texture_format};
 
 const PAD: u32 = 32;
 const PAD_SIZE: u32 = TILE_SIZE + PAD * 2; // 320x320
@@ -168,10 +170,13 @@ pub struct FilterPipeline {
 }
 
 impl FilterPipeline {
-    pub fn new(device: &wgpu::Device, tile_format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, pixel_format: PixelFormat) -> Self {
+        let tile_format = texture_format(pixel_format);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Tile Filter Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/tile_filter.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [COLOR_WGSL, include_str!("shaders/tile_filter.wgsl")].concat().into(),
+            ),
         });
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -249,7 +254,10 @@ impl FilterPipeline {
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[blend_constant(pixel_format)],
+                    ..Default::default()
+                },
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,

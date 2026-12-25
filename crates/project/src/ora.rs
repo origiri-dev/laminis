@@ -5,7 +5,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{ProjectError, Result};
-use laminis_canvas::layer::BlendMode;
+use laminis_color::BlendMode;
 
 /// An individual layer in an OpenRaster (.ora) document.
 #[derive(Clone, Debug)]

@@ -1,9 +1,13 @@
-//! Interactive Layer / Selection Transform Session (`Ctrl+T`) with bilinear
-//! resampling preview and CoW Undo snapshot preservation.
+//! Interactive layer / selection transform (`Ctrl+T`): the lifted pixels and
+//! where they land. The canvas shows it live tile by tile and keeps a
+//! copy-on-write snapshot for cancelling and undo.
+
+use std::collections::{HashMap, HashSet};
 
 use glam::Vec2;
+use laminis_color::over;
 
-use crate::tile::{TileCoord, TileSlot};
+use crate::tile::{TILE_SIZE, TileCoord, TileSlot, tiles_for_rect};
 
 /// Affine transform parameters around the captured region's center pivot.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,16 +31,16 @@ impl Default for TransformParams {
     }
 }
 
-/// Active interactive transform session (`Ctrl+T`).
+/// An active transform. Pixels are working values of the document.
 pub struct TransformSession {
     pub layer_index: usize,
     pub layer_id: u32,
-    /// Full pre-transform CoW tile snapshot for O(1) cancel or undo push on commit.
+    /// The layer before the transform, for cancelling and undo.
     pub original_tiles: Vec<(TileCoord, Option<TileSlot>)>,
-    /// Background layer pixels (with the transformed selection region lifted/cleared).
-    pub base_rgba: Vec<u8>,
-    /// Tight cropped cutout RGBA8 pixels being transformed.
-    pub cutout_rgba: Vec<u8>,
+    /// What stays behind, for the tiles the pixels were lifted from.
+    pub(crate) base: HashMap<TileCoord, Vec<[f32; 4]>>,
+    /// The lifted pixels, tightly cropped.
+    pub(crate) cutout: Vec<[f32; 4]>,
     pub cutout_x: u32,
     pub cutout_y: u32,
     pub cutout_w: u32,
@@ -44,6 +48,8 @@ pub struct TransformSession {
     pub canvas_w: u32,
     pub canvas_h: u32,
     pub params: TransformParams,
+    /// The tiles that differ from the original now.
+    pub(crate) shown: HashSet<TileCoord>,
 }
 
 impl TransformSession {
@@ -55,187 +61,168 @@ impl TransformSession {
         )
     }
 
-    /// Computes the destination canvas bounding box `(min_x, min_y, max_x, max_y)` of the
-    /// transformed cutout.
+    /// The box `(min_x, min_y, max_x, max_y)` on the canvas the transformed
+    /// cutout lies in.
     pub fn transformed_bounds(&self) -> (u32, u32, u32, u32) {
         let p = self.pivot();
         let hw = self.cutout_w as f32 * 0.5;
         let hh = self.cutout_h as f32 * 0.5;
-        let cos_r = self.params.rotation.cos();
-        let sin_r = self.params.rotation.sin();
+        let (sin_r, cos_r) = self.params.rotation.sin_cos();
 
-        let corners = [(-hw, -hh), (hw, -hh), (-hw, hh), (hw, hh)];
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-
-        for (lx, ly) in corners {
+        let mut min = Vec2::INFINITY;
+        let mut max = Vec2::NEG_INFINITY;
+        for (lx, ly) in [(-hw, -hh), (hw, -hh), (-hw, hh), (hw, hh)] {
             let sx = lx * self.params.scale_x;
             let sy = ly * self.params.scale_y;
-            let rx = sx * cos_r - sy * sin_r + p.x + self.params.tx;
-            let ry = sx * sin_r + sy * cos_r + p.y + self.params.ty;
-            min_x = min_x.min(rx);
-            min_y = min_y.min(ry);
-            max_x = max_x.max(rx);
-            max_y = max_y.max(ry);
+            let corner = Vec2::new(
+                sx * cos_r - sy * sin_r + p.x + self.params.tx,
+                sx * sin_r + sy * cos_r + p.y + self.params.ty,
+            );
+            min = min.min(corner);
+            max = max.max(corner);
         }
 
-        let x0 = (min_x.floor() - 1.0).clamp(0.0, self.canvas_w as f32) as u32;
-        let y0 = (min_y.floor() - 1.0).clamp(0.0, self.canvas_h as f32) as u32;
-        let x1 = (max_x.ceil() + 1.0).clamp(0.0, self.canvas_w as f32) as u32;
-        let y1 = (max_y.ceil() + 1.0).clamp(0.0, self.canvas_h as f32) as u32;
-        (x0, y0, x1, y1)
+        let clamp = |v: f32, size: u32| v.clamp(0.0, size as f32) as u32;
+        (
+            clamp(min.x.floor() - 1.0, self.canvas_w),
+            clamp(min.y.floor() - 1.0, self.canvas_h),
+            clamp(max.x.ceil() + 1.0, self.canvas_w),
+            clamp(max.y.ceil() + 1.0, self.canvas_h),
+        )
     }
 
-    /// Renders `self.base_rgba` + bilinearly resampled `self.cutout_rgba` into a full canvas RGBA8 buffer.
-    pub fn render_composite_rgba(&self) -> Vec<u8> {
-        let mut out = self.base_rgba.clone();
-        if self.cutout_w == 0 || self.cutout_h == 0 {
-            return out;
-        }
-        if self.params.scale_x.abs() < 1e-4 || self.params.scale_y.abs() < 1e-4 {
-            return out;
-        }
-
+    /// The tiles the transformed cutout lies on.
+    pub fn landing_tiles(&self) -> Vec<TileCoord> {
         let (x0, y0, x1, y1) = self.transformed_bounds();
+        tiles_for_rect(
+            x0 as f32,
+            y0 as f32,
+            x1 as f32,
+            y1 as f32,
+            self.canvas_w,
+            self.canvas_h,
+        )
+    }
+
+    /// Lays the transformed cutout over the pixels of one tile.
+    pub fn render_onto(&self, coord: TileCoord, pixels: &mut [[f32; 4]]) {
+        let params = self.params;
+        if params.scale_x.abs() < 1e-4 || params.scale_y.abs() < 1e-4 {
+            return;
+        }
+        let (x0, y0, x1, y1) = self.transformed_bounds();
+        let (ox, oy) = coord.pixel_origin();
         let pivot = self.pivot();
-        let cos_r = (-self.params.rotation).cos();
-        let sin_r = (-self.params.rotation).sin();
-        let inv_sx = 1.0 / self.params.scale_x;
-        let inv_sy = 1.0 / self.params.scale_y;
+        let (sin_r, cos_r) = (-params.rotation).sin_cos();
         let hw = self.cutout_w as f32 * 0.5;
         let hh = self.cutout_h as f32 * 0.5;
-        let cw = self.cutout_w as i32;
-        let ch = self.cutout_h as i32;
-        let out_w = self.canvas_w as usize;
 
-        for y in y0..y1 {
-            let dy = (y as f32 + 0.5) - (pivot.y + self.params.ty);
-            let row = y as usize * out_w;
-            for x in x0..x1 {
-                let dx = (x as f32 + 0.5) - (pivot.x + self.params.tx);
-                // Inverse transform: rotate back, unscale, shift to cutout local coords
-                let ux = (dx * cos_r - dy * sin_r) * inv_sx + hw - 0.5;
-                let uy = (dx * sin_r + dy * cos_r) * inv_sy + hh - 0.5;
-
-                if ux < -0.5 || uy < -0.5 || ux > (cw as f32 - 0.5) || uy > (ch as f32 - 0.5) {
+        for y in y0.max(oy)..y1.min(oy + TILE_SIZE) {
+            let dy = (y as f32 + 0.5) - (pivot.y + params.ty);
+            for x in x0.max(ox)..x1.min(ox + TILE_SIZE) {
+                let dx = (x as f32 + 0.5) - (pivot.x + params.tx);
+                // Backwards: rotate, unscale, move to the cutout's own pixels.
+                let ux = (dx * cos_r - dy * sin_r) / params.scale_x + hw - 0.5;
+                let uy = (dx * sin_r + dy * cos_r) / params.scale_y + hh - 0.5;
+                if ux < -0.5
+                    || uy < -0.5
+                    || ux > self.cutout_w as f32 - 0.5
+                    || uy > self.cutout_h as f32 - 0.5
+                {
                     continue;
                 }
-
-                let sampled = sample_bilinear_rgba(&self.cutout_rgba, cw, ch, ux, uy);
-                let sa = sampled[3];
-                if sa <= 1e-4 {
-                    continue;
-                }
-
-                // Alpha-over onto `base_rgba`
-                let off = (row + x as usize) * 4;
-                let dr = out[off] as f32 / 255.0;
-                let dg = out[off + 1] as f32 / 255.0;
-                let db = out[off + 2] as f32 / 255.0;
-                let da = out[off + 3] as f32 / 255.0;
-
-                let out_a = sa + da * (1.0 - sa);
-                if out_a > 1e-5 {
-                    let sr = sampled[0];
-                    let sg = sampled[1];
-                    let sb = sampled[2];
-                    let out_r = (sr * sa + dr * da * (1.0 - sa)) / out_a;
-                    let out_g = (sg * sa + dg * da * (1.0 - sa)) / out_a;
-                    let out_b = (sb * sa + db * da * (1.0 - sa)) / out_a;
-                    out[off] = (out_r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    out[off + 1] = (out_g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    out[off + 2] = (out_b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    out[off + 3] = (out_a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let sample = self.sample(ux, uy);
+                if sample[3] > 1e-4 {
+                    let at = ((y - oy) * TILE_SIZE + (x - ox)) as usize;
+                    pixels[at] = over(sample, pixels[at]);
                 }
             }
         }
-        out
-    }
-}
-
-/// Bilinear RGBA8 sampling with premultiplied-alpha weighting to avoid dark edge fringing.
-fn sample_bilinear_rgba(buf: &[u8], w: i32, h: i32, x: f32, y: f32) -> [f32; 4] {
-    let x0 = x.floor() as i32;
-    let y0 = y.floor() as i32;
-    let tx = x - x0 as f32;
-    let ty = y - y0 as f32;
-
-    let fetch = |ix: i32, iy: i32| -> [f32; 4] {
-        if ix < 0 || iy < 0 || ix >= w || iy >= h {
-            return [0.0; 4];
-        }
-        let off = ((iy * w + ix) * 4) as usize;
-        let a = buf[off + 3] as f32 / 255.0;
-        [
-            (buf[off] as f32 / 255.0) * a,
-            (buf[off + 1] as f32 / 255.0) * a,
-            (buf[off + 2] as f32 / 255.0) * a,
-            a,
-        ]
-    };
-
-    let p00 = fetch(x0, y0);
-    let p10 = fetch(x0 + 1, y0);
-    let p01 = fetch(x0, y0 + 1);
-    let p11 = fetch(x0 + 1, y0 + 1);
-
-    let mut premul = [0.0f32; 4];
-    for c in 0..4 {
-        let top = p00[c] + (p10[c] - p00[c]) * tx;
-        let bot = p01[c] + (p11[c] - p01[c]) * tx;
-        premul[c] = top + (bot - top) * ty;
     }
 
-    let a = premul[3].clamp(0.0, 1.0);
-    if a <= 1e-5 {
-        return [0.0; 4];
+    /// The cutout between four of its pixels.
+    fn sample(&self, x: f32, y: f32) -> [f32; 4] {
+        let (x0, y0) = (x.floor(), y.floor());
+        let (tx, ty) = (x - x0, y - y0);
+        let fetch = |dx: i64, dy: i64| -> [f32; 4] {
+            let (ix, iy) = (x0 as i64 + dx, y0 as i64 + dy);
+            let inside = ix >= 0
+                && iy >= 0
+                && ix < i64::from(self.cutout_w)
+                && iy < i64::from(self.cutout_h);
+            if inside {
+                self.cutout[(iy * i64::from(self.cutout_w) + ix) as usize]
+            } else {
+                [0.0; 4]
+            }
+        };
+        let (p00, p10, p01, p11) = (fetch(0, 0), fetch(1, 0), fetch(0, 1), fetch(1, 1));
+        std::array::from_fn(|c| {
+            let top = p00[c] + (p10[c] - p00[c]) * tx;
+            let bottom = p01[c] + (p11[c] - p01[c]) * tx;
+            top + (bottom - top) * ty
+        })
     }
-    [
-        (premul[0] / a).clamp(0.0, 1.0),
-        (premul[1] / a).clamp(0.0, 1.0),
-        (premul[2] / a).clamp(0.0, 1.0),
-        a,
-    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn transform_translation_moves_cutout_accurately() {
-        let mut cutout = vec![0u8; 4 * 4 * 4];
-        for px in cutout.chunks_exact_mut(4) {
-            px.copy_from_slice(&[255, 0, 0, 255]);
-        }
-        let session = TransformSession {
+    fn session(params: TransformParams) -> TransformSession {
+        TransformSession {
             layer_index: 0,
             layer_id: 1,
             original_tiles: Vec::new(),
-            base_rgba: vec![0u8; 32 * 32 * 4],
-            cutout_rgba: cutout,
+            base: HashMap::new(),
+            cutout: vec![[1.0, 0.0, 0.0, 1.0]; 16],
             cutout_x: 4,
             cutout_y: 4,
             cutout_w: 4,
             cutout_h: 4,
-            canvas_w: 32,
+            canvas_w: 600,
             canvas_h: 32,
-            params: TransformParams {
-                tx: 10.0,
-                ty: 6.0,
-                scale_x: 1.0,
-                scale_y: 1.0,
-                rotation: 0.0,
-            },
+            params,
+            shown: HashSet::new(),
+        }
+    }
+
+    fn render(session: &TransformSession, coord: TileCoord) -> Vec<[f32; 4]> {
+        let mut pixels = vec![[0.0; 4]; (TILE_SIZE * TILE_SIZE) as usize];
+        session.render_onto(coord, &mut pixels);
+        pixels
+    }
+
+    #[test]
+    fn whole_pixel_moves_are_exact() {
+        let session = session(TransformParams {
+            tx: 10.0,
+            ty: 6.0,
+            ..TransformParams::default()
+        });
+        let pixels = render(&session, TileCoord::new(0, 0));
+        let at = |x: u32, y: u32| pixels[(y * TILE_SIZE + x) as usize];
+        assert_eq!(at(5, 5), [0.0; 4]);
+        assert_eq!(at(14, 10), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(at(17, 13), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(at(18, 13), [0.0; 4]);
+    }
+
+    #[test]
+    fn a_cutout_across_two_tiles_lands_on_both() {
+        // From x = 4 to 254: two pixels on each side of the tile edge.
+        let session = session(TransformParams {
+            tx: 250.0,
+            ..TransformParams::default()
+        });
+        assert_eq!(
+            session.landing_tiles(),
+            [TileCoord::new(0, 0), TileCoord::new(1, 0)]
+        );
+        let covered = |tx: u32| {
+            let pixels = render(&session, TileCoord::new(tx, 0));
+            pixels.iter().filter(|p| p[3] > 0.0).count()
         };
-        let rendered = session.render_composite_rgba();
-        // Original position (5, 5) should now be transparent
-        assert_eq!(rendered[(5 * 32 + 5) * 4 + 3], 0);
-        // Translated position (15, 11) should be opaque red
-        let dst = (11 * 32 + 15) * 4;
-        assert_eq!(rendered[dst], 255);
-        assert_eq!(rendered[dst + 3], 255);
+        assert_eq!((covered(0), covered(1)), (8, 8));
     }
 }

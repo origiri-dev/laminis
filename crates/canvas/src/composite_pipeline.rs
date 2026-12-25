@@ -1,18 +1,20 @@
 //! Tile-based GPU layer blending, stroke commit (Normal + true Erase),
-//! linear->sRGB dithered presentation, and dual-contrast brush cursor rendering.
+//! presentation in sRGB, and dual-contrast brush cursor rendering.
 
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
+use laminis_color::{BLEND_WGSL, BlendMode, BlendSpace, COLOR_WGSL, PixelFormat, Precision};
 
-use crate::color::srgb_to_linear;
 use crate::guides::CanvasGuides;
 use crate::layer::{
-    BlendMode, Layer, effective_opacity, effective_visibility, find_clip_base_index,
+    Layer, effective_opacity, effective_visibility, find_clip_base_index,
 };
 use crate::scratch::{ScratchBuffer, StrokeBlendMode};
-use crate::tile::{TILE_SIZE, TileCoord, TileSlot, TileTexture};
+use crate::tile::{
+    TILE_SIZE, TileCoord, TileSlot, TileTexture, blend_constant, texture_format,
+};
 use crate::transform::CanvasTransform;
 
 const UNIFORM_STRIDE: usize = 256;
@@ -43,24 +45,19 @@ impl CanvasBackground {
         }
     }
 
-    /// Evaluates the background linear RGB color at pixel `(x, y)` (for eyedropper/export).
-    pub fn linear_rgb_at(&self, x: u32, y: u32) -> [f32; 3] {
-        match *self {
-            Self::White => [1.0, 1.0, 1.0],
-            Self::Checkerboard => {
-                let check = ((x / 16) + (y / 16)) % 2;
-                if check == 0 {
-                    [0.89, 0.89, 0.89]
-                } else {
-                    [0.64, 0.64, 0.64]
-                }
-            }
-            Self::Solid(c) => [
-                srgb_to_linear(c[0]),
-                srgb_to_linear(c[1]),
-                srgb_to_linear(c[2]),
-            ],
+    /// Its two colors in sRGB; they differ only for a checkerboard.
+    fn colors(self) -> [[f32; 3]; 2] {
+        match self {
+            Self::White => [[1.0; 3]; 2],
+            Self::Checkerboard => [[0.95; 3], [0.82; 3]],
+            Self::Solid([r, g, b, _]) => [[r, g, b]; 2],
         }
+    }
+
+    /// The working value of the background at pixel `(x, y)`.
+    pub fn working_at(self, space: BlendSpace, x: u32, y: u32) -> [f32; 4] {
+        let [r, g, b] = self.colors()[((x / 16 + y / 16) % 2) as usize];
+        space.enter([r, g, b, 1.0])
     }
 }
 
@@ -90,11 +87,8 @@ struct DisplayUniforms {
     canvas_size: [f32; 2],
     viewport_size: [f32; 2],
     view_proj: [f32; 16],
-    bg_color_linear: [f32; 4],
-    bg_mode: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    bg_color: [f32; 4],
+    bg_other: [f32; 4],
 }
 
 #[repr(C)]
@@ -153,8 +147,9 @@ struct GuidesUniforms {
 /// GPU pipelines for tile composition, stroke commit, screen presentation, and brush cursor.
 pub struct CompositePipeline {
     sampler_linear: wgpu::Sampler,
+    pixel_format: PixelFormat,
     sampler_nearest: wgpu::Sampler,
-    /// Shared 1x1 transparent Rgba16Float dummy texture for missing/empty tile slots.
+    /// Shared 1x1 transparent dummy texture for missing/empty tile slots.
     empty_tile_view: wgpu::TextureView,
     /// Reusable ping-pong scratch tile for multi-layer shader blending.
     ping_tile: TileTexture,
@@ -201,9 +196,10 @@ pub struct CompositePipeline {
 impl CompositePipeline {
     pub fn new(
         device: &wgpu::Device,
-        tile_format: wgpu::TextureFormat,
+        pixel_format: PixelFormat,
         display_format: wgpu::TextureFormat,
     ) -> Self {
+        let tile_format = texture_format(pixel_format);
         let sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Canvas Linear Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -242,7 +238,9 @@ impl CompositePipeline {
         // --- 1. Tile Blend Pipeline ---
         let blend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Tile Blend Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/tile_blend.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [BLEND_WGSL, include_str!("shaders/tile_blend.wgsl")].concat().into(),
+            ),
         });
 
         let tile_blend_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -457,7 +455,9 @@ impl CompositePipeline {
         // --- 3. Display Presentation Pipelines ---
         let disp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Composite Presentation Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/composite.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [COLOR_WGSL, include_str!("shaders/composite.wgsl")].concat().into(),
+            ),
         });
 
         let display_global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -506,6 +506,15 @@ impl CompositePipeline {
             ],
         });
 
+        let present_constants = [
+            blend_constant(pixel_format),
+            ("dither", f64::from(u8::from(pixel_format.precision == Precision::F16))),
+        ];
+        let present_options = wgpu::PipelineCompilationOptions {
+            constants: &present_constants,
+            ..Default::default()
+        };
+
         let bg_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Canvas Background Layout"),
             bind_group_layouts: &[Some(&display_global_bgl)],
@@ -529,7 +538,7 @@ impl CompositePipeline {
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-                compilation_options: Default::default(),
+                compilation_options: present_options.clone(),
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
@@ -561,7 +570,7 @@ impl CompositePipeline {
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-                compilation_options: Default::default(),
+                compilation_options: present_options.clone(),
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
@@ -809,6 +818,7 @@ impl CompositePipeline {
 
         Self {
             sampler_linear,
+            pixel_format,
             sampler_nearest,
             empty_tile_view,
             ping_tile,
@@ -899,7 +909,7 @@ impl CompositePipeline {
     }
 
     /// GPU-blends `src_tile` onto `dst_tile` (in-place via `self.ping_tile`) using the exact
-    /// 14-mode linear premultiplied blend shader (optionally clipped by `dst_tile` itself when
+    /// 14-mode blend shader (optionally clipped by `dst_tile` itself when
     /// `clip_to_dst` is true, as in Merge Down of a clipped layer).
     pub fn merge_tile_pair(
         &mut self,
@@ -914,7 +924,7 @@ impl CompositePipeline {
     ) {
         let uniforms = TileBlendUniforms {
             opacity,
-            blend_mode: blend_mode.to_u32(),
+            blend_mode: blend_mode.index(),
             scratch_mode: 0,
             flags: if clip_to_dst { 1 } else { 0 },
             solid_color: [0.0; 4],
@@ -999,7 +1009,7 @@ impl CompositePipeline {
 
     /// Re-composites a batch of `(TileCoord, &TileTexture destination)` tiles across all visible layers
     /// (plus the active scratch buffer, folder visibility/opacity cascades, alpha lock preview,
-    /// and `clip_to_below` clipping masks) in linear `Rgba16Float` space.
+    /// and `clip_to_below` clipping masks).
     pub fn composite_tiles_batch(
         &mut self,
         device: &wgpu::Device,
@@ -1134,7 +1144,7 @@ impl CompositePipeline {
                     use_clip_mask,
                     uniforms: TileBlendUniforms {
                         opacity: eff_op[li],
-                        blend_mode: layer.blend_mode.to_u32(),
+                        blend_mode: layer.blend_mode.index(),
                         scratch_mode,
                         flags: (if use_clip_mask { 1 } else { 0 }) | solid_flag,
                         solid_color,
@@ -1274,7 +1284,7 @@ impl CompositePipeline {
         }
     }
 
-    /// Presents the canvas background, visible composited tiles (with linear->sRGB dithering),
+    /// Presents the canvas background, visible composited tiles ,
     /// and optional GPU brush cursor ring onto `display_view`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_display(
@@ -1290,29 +1300,16 @@ impl CompositePipeline {
         selection_ants: Option<(&wgpu::TextureView, f32)>,
         guides: Option<&CanvasGuides>,
     ) {
-        let (bg_mode, bg_color_linear) = match background {
-            CanvasBackground::White => (0u32, [1.0, 1.0, 1.0, 1.0]),
-            CanvasBackground::Checkerboard => (1u32, [1.0, 1.0, 1.0, 1.0]),
-            CanvasBackground::Solid(c) => (
-                2u32,
-                [
-                    srgb_to_linear(c[0]),
-                    srgb_to_linear(c[1]),
-                    srgb_to_linear(c[2]),
-                    1.0,
-                ],
-            ),
-        };
+        let [bg_color, bg_other] = background.colors().map(|[r, g, b]| {
+            self.pixel_format.blend_space.enter([r, g, b, 1.0])
+        });
 
         let disp_u = DisplayUniforms {
             canvas_size: [transform.canvas_size.x, transform.canvas_size.y],
             viewport_size: [transform.viewport_size.x, transform.viewport_size.y],
             view_proj: transform.view_projection_matrix().to_cols_array(),
-            bg_color_linear,
-            bg_mode,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
+            bg_color,
+            bg_other,
         };
         queue.write_buffer(&self.display_uniform_buf, 0, bytemuck::bytes_of(&disp_u));
 

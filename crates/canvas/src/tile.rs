@@ -7,74 +7,36 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use laminis_color::{BlendSpace, PixelFormat, Precision};
+
 /// Tile edge length in pixels (256 × 256).
 ///
-/// With `Rgba16Float` (8 bytes/pixel), each row is `256 * 8 = 2048` bytes —
-/// an exact multiple of `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT` (256), requiring
-/// zero row padding during GPU/CPU transfers.
+/// A row is 1024 or 2048 bytes, a multiple of
+/// `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`, so transfers need no padding.
 pub const TILE_SIZE: u32 = 256;
 
-/// Internal GPU texture format for all tiles and intermediate buffers:
-/// 16-bit floating-point linear RGBA with premultiplied alpha.
-pub const TILE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Pixels in a tile.
+pub const TILE_PIXELS: usize = (TILE_SIZE * TILE_SIZE) as usize;
 
-/// Bytes per pixel for `TILE_FORMAT` (`Rgba16Float`).
-pub const TILE_BYTES_PER_PIXEL: u32 = 8;
-
-/// Row byte stride for a single `Rgba16Float` tile (`256 * 8 = 2048`).
-pub const TILE_BYTES_PER_ROW: u32 = TILE_SIZE * TILE_BYTES_PER_PIXEL;
-
-/// Canvas color precision mode (`8-bit` standard vs `16-bit` high dynamic range).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum CanvasColorDepth {
-    /// 8-bit per channel linear premultiplied RGBA (`Rgba8Unorm`, 256 KB per tile).
-    #[default]
-    Rgba8,
-    /// 16-bit floating-point per channel linear premultiplied RGBA (`Rgba16Float`, 512 KB per tile).
-    Rgba16Float,
+/// The texture format of tiles. The GPU converts 8-bit linear documents
+/// itself: they are stored sRGB-encoded, and shaders and blending see linear.
+pub fn texture_format(format: PixelFormat) -> wgpu::TextureFormat {
+    match (format.precision, format.blend_space) {
+        (Precision::U8, BlendSpace::Srgb) => wgpu::TextureFormat::Rgba8Unorm,
+        (Precision::U8, BlendSpace::Linear) => wgpu::TextureFormat::Rgba8UnormSrgb,
+        (Precision::F16, _) => wgpu::TextureFormat::Rgba16Float,
+    }
 }
 
-impl CanvasColorDepth {
-    #[inline]
-    pub const fn wgpu_format(self) -> wgpu::TextureFormat {
-        match self {
-            Self::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
-            Self::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
-        }
-    }
+/// The constant that tells a shader with `laminis_color::COLOR_WGSL` the
+/// document's blend space.
+pub(crate) fn blend_constant(format: PixelFormat) -> (&'static str, f64) {
+    let linear = format.blend_space == BlendSpace::Linear;
+    ("blend_linear", f64::from(u8::from(linear)))
+}
 
-    #[inline]
-    pub const fn bytes_per_pixel(self) -> u32 {
-        match self {
-            Self::Rgba8 => 4,
-            Self::Rgba16Float => 8,
-        }
-    }
-
-    #[inline]
-    pub const fn bytes_per_row(self) -> u32 {
-        TILE_SIZE * self.bytes_per_pixel()
-    }
-
-    #[inline]
-    pub const fn tile_byte_size(self) -> usize {
-        (self.bytes_per_row() * TILE_SIZE) as usize
-    }
-
-    #[inline]
-    pub const fn tag(self) -> &'static str {
-        match self {
-            Self::Rgba8 => "rgba8",
-            Self::Rgba16Float => "rgba16f",
-        }
-    }
-
-    pub fn from_tag(tag: &str) -> Self {
-        match tag {
-            "rgba8" => Self::Rgba8,
-            _ => Self::Rgba16Float,
-        }
-    }
+pub fn tile_byte_size(format: PixelFormat) -> usize {
+    TILE_PIXELS * format.bytes_per_pixel()
 }
 
 /// Integer tile grid coordinate `(tx, ty)`.
@@ -184,7 +146,25 @@ impl TileTexture {
         self.clear_color(encoder, wgpu::Color::TRANSPARENT);
     }
 
-    /// Clears this tile to an arbitrary linear premultiplied `color`.
+    /// Replaces all pixels with stored bytes.
+    pub fn upload(&self, queue: &wgpu::Queue, format: PixelFormat, bytes: &[u8]) {
+        queue.write_texture(
+            self.texture.as_image_copy(),
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(TILE_SIZE * format.bytes_per_pixel() as u32),
+                rows_per_image: Some(TILE_SIZE),
+            },
+            wgpu::Extent3d {
+                width: TILE_SIZE,
+                height: TILE_SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Clears this tile to a working value.
     pub fn clear_color(&self, encoder: &mut wgpu::CommandEncoder, color: wgpu::Color) {
         let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Clear Tile"),
@@ -208,7 +188,6 @@ impl TileTexture {
 /// LZ4-compressed CPU-resident tile payload (zero GPU texture).
 #[derive(Clone, Debug)]
 pub struct CompressedTile {
-    pub color_depth: CanvasColorDepth,
     pub compressed_bytes: Vec<u8>,
 }
 
@@ -217,55 +196,28 @@ pub struct CompressedTile {
 pub enum TileSlot {
     /// Active GPU-resident texture.
     Gpu(Arc<TileTexture>),
-    /// Uniform linear premultiplied RGBA color (zero GPU texture).
+    /// One working value everywhere (zero GPU texture).
     Solid([f32; 4]),
     /// LZ4-compressed CPU-resident tile (zero GPU texture).
     Compressed(Arc<CompressedTile>),
 }
 
-/// Classifies raw linear premultiplied tile bytes into `None` (all transparent),
-/// `Some(TileSlot::Solid)` (all pixels identical), or `Some(TileSlot::Compressed)` (LZ4).
-pub fn compress_raw_tile(color_depth: CanvasColorDepth, raw: &[u8]) -> Option<TileSlot> {
+/// What to keep of a tile's stored bytes: nothing (all transparent), one
+/// color, or the bytes compressed.
+pub fn compress_raw_tile(format: PixelFormat, raw: &[u8]) -> Option<TileSlot> {
     if raw.iter().all(|&b| b == 0) {
         return None;
     }
-
-    match color_depth {
-        CanvasColorDepth::Rgba8 => {
-            if let Some(first) = raw.get(0..4)
-                && raw.chunks_exact(4).all(|px| px == first)
-            {
-                return Some(TileSlot::Solid([
-                    first[0] as f32 / 255.0,
-                    first[1] as f32 / 255.0,
-                    first[2] as f32 / 255.0,
-                    first[3] as f32 / 255.0,
-                ]));
-            }
-        }
-        CanvasColorDepth::Rgba16Float => {
-            if let Some(first) = raw.get(0..8)
-                && raw.chunks_exact(8).all(|px| px == first)
-            {
-                let u16s: &[u16] = bytemuck::cast_slice(first);
-                return Some(TileSlot::Solid([
-                    crate::color::f16_to_f32(u16s[0]),
-                    crate::color::f16_to_f32(u16s[1]),
-                    crate::color::f16_to_f32(u16s[2]),
-                    crate::color::f16_to_f32(u16s[3]),
-                ]));
-            }
-        }
+    let first = raw.get(..format.bytes_per_pixel())?;
+    if raw.chunks_exact(first.len()).all(|px| px == first) {
+        return Some(TileSlot::Solid(format.decode(first)[0]));
     }
-
-    let compressed_bytes = lz4_flex::compress_prepend_size(raw);
     Some(TileSlot::Compressed(Arc::new(CompressedTile {
-        color_depth,
-        compressed_bytes,
+        compressed_bytes: lz4_flex::compress_prepend_size(raw),
     })))
 }
 
-/// Decompresses an LZ4-compressed tile back into raw linear premultiplied bytes.
+/// Decompresses an LZ4-compressed tile back into its stored bytes.
 pub fn decompress_tile_raw(comp: &CompressedTile) -> Option<Vec<u8>> {
     lz4_flex::decompress_size_prepended(&comp.compressed_bytes).ok()
 }
@@ -573,19 +525,19 @@ mod tests {
 
     #[test]
     fn compress_raw_tile_handles_empty_solid_and_patterned_rgba8() {
-        let depth = CanvasColorDepth::Rgba8;
-        let len = depth.tile_byte_size();
+        let format = PixelFormat::default();
+        let len = tile_byte_size(format);
 
         // 1. All-zero -> None (empty)
         let empty = vec![0u8; len];
-        assert!(compress_raw_tile(depth, &empty).is_none());
+        assert!(compress_raw_tile(format, &empty).is_none());
 
         // 2. Uniform color -> Solid
         let mut solid = Vec::with_capacity(len);
         for _ in 0..(TILE_SIZE * TILE_SIZE) {
             solid.extend_from_slice(&[255, 0, 128, 255]);
         }
-        match compress_raw_tile(depth, &solid) {
+        match compress_raw_tile(format, &solid) {
             Some(TileSlot::Solid(c)) => {
                 assert!((c[0] - 1.0).abs() < 1e-3);
                 assert!((c[1] - 0.0).abs() < 1e-3);
@@ -600,7 +552,7 @@ mod tests {
             pat[i * 4] = (i % 251) as u8;
             pat[i * 4 + 3] = 255;
         }
-        match compress_raw_tile(depth, &pat) {
+        match compress_raw_tile(format, &pat) {
             Some(TileSlot::Compressed(comp)) => {
                 assert!(comp.compressed_bytes.len() < len);
                 let restored = decompress_tile_raw(&comp).expect("decompress succeeds");

@@ -1,4 +1,4 @@
-//! GPU pipeline for rendering brush dabs into sparse `256 × 256` `Rgba16Float` tiles,
+//! GPU pipeline for rendering brush dabs into sparse `256 × 256` tiles,
 //! supporting custom grayscale brush tip images and world-locked seamless paper grain textures.
 
 use std::collections::HashMap;
@@ -7,7 +7,9 @@ use std::mem::size_of;
 use bytemuck::{Pod, Zeroable};
 use laminis_brush::{DabInstance, GRAIN_TEX_SIZE, GrayscaleTexture, TIP_TEX_SIZE};
 
-use crate::tile::{TILE_SIZE, TileCoord, TileTexture};
+use laminis_color::{COLOR_WGSL, PixelFormat};
+
+use crate::tile::{TILE_SIZE, TileCoord, TileTexture, blend_constant, texture_format};
 
 /// Uniform block stride satisfying WebGPU/wgpu `min_uniform_buffer_offset_alignment` (256 bytes).
 const UNIFORM_STRIDE: usize = 256;
@@ -22,7 +24,7 @@ struct TileDabUniforms {
     _pad: f32,
 }
 
-/// GPU instanced dab renderer targeting `256 × 256` `Rgba16Float` premultiplied tiles.
+/// GPU instanced dab renderer targeting `256 × 256` premultiplied tiles.
 pub struct DabPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -42,10 +44,12 @@ pub struct DabPipeline {
 }
 
 impl DabPipeline {
-    pub fn new(device: &wgpu::Device, tile_format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, pixel_format: PixelFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Tile Dab Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/dab.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [COLOR_WGSL, include_str!("shaders/dab.wgsl")].concat().into(),
+            ),
         });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -242,11 +246,14 @@ impl DabPipeline {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: tile_format,
+                    format: texture_format(pixel_format),
                     blend: Some(premul_over),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[blend_constant(pixel_format)],
+                    ..Default::default()
+                },
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,

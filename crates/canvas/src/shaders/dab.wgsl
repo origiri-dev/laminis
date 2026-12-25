@@ -46,22 +46,6 @@ struct VertexOutput {
     @location(10) @interpolate(flat) grain_tex_index: f32,
 };
 
-fn srgb_channel_to_linear(c: f32) -> f32 {
-    let clamped = clamp(c, 0.0, 1.0);
-    if (clamped <= 0.04045) {
-        return clamped / 12.92;
-    }
-    return pow((clamped + 0.055) / 1.055, 2.4);
-}
-
-fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        srgb_channel_to_linear(rgb.r),
-        srgb_channel_to_linear(rgb.g),
-        srgb_channel_to_linear(rgb.b),
-    );
-}
-
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     var quad_uv = array<vec2<f32>, 6>(
@@ -180,7 +164,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Output premultiplied linear RGBA for Rgba16Float tiles
-    let linear_rgb = srgb_to_linear(in.color.rgb);
-    return vec4<f32>(linear_rgb * final_alpha, final_alpha);
+    return vec4<f32>(from_srgb(in.color.rgb) * final_alpha, final_alpha);
 }

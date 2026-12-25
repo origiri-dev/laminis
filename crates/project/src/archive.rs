@@ -1,34 +1,33 @@
-//! `.laminis` v2 lossless 16-bit (`Rgba16Float`) compressed sparse-tile project archive.
+//! The `.laminis` document: a ZIP archive with every layer and its pixels.
 //!
-//! Archive layout (ZIP + Deflate):
-//! - `manifest.json`: Canvas dimensions, DPI, background, active layer, and full hierarchical layer metadata
-//!   (folders, parent links, clipping masks, alpha lock, reference flag, edit lock, 14 blend modes).
-//! - `tiles/layer_<id>/tile_<tx>_<ty>.f16`: Raw `256 × 256 × 8` bytes of linear premultiplied `Rgba16Float`
-//!   tile data (stored only for occupied sparse tiles).
-//! - `thumbnail.png`: Flattened sRGB PNG preview.
+//! - `manifest.json`: size, resolution, how colors are mixed and stored,
+//!   background, and the layers with their attributes and hierarchy.
+//! - `tiles/layer_<id>/tile_<tx>_<ty>.<precision>`: the pixels of each occupied
+//!   `256 × 256` tile exactly as stored: premultiplied, 8-bit sRGB-encoded or
+//!   16-bit float in the document's blend space (`laminis_color::PixelFormat`).
+//! - `thumbnail.png`: the flattened picture, sRGB.
 //!
-//! Includes transparent backward-compatible fallback loading for v1 `.laminis` archives.
+//! An archive of another `format_version` is refused.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
-use laminis_canvas::layer::{BlendMode, Layer};
-use laminis_canvas::{Canvas, CanvasBackground, CanvasColorDepth, TileCoord};
+use laminis_canvas::layer::Layer;
+use laminis_canvas::{Canvas, CanvasBackground, TileCoord, tile::tile_byte_size};
+use laminis_color::{BlendMode, BlendSpace, PixelFormat, Precision};
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::ProjectError;
 use crate::image_export::{ImageExportOptions, export_canvas_to_png};
-use crate::laminis_proj;
-use crate::ora;
 
-pub const LAMINIS_V2_FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct V2LayerMeta {
+pub struct LayerMeta {
     pub id: u32,
     pub name: String,
     pub is_folder: bool,
@@ -45,35 +44,47 @@ pub struct V2LayerMeta {
     pub tile_coords: Vec<[u32; 2]>,
 }
 
-fn default_color_depth() -> String {
-    CanvasColorDepth::Rgba16Float.tag().to_string()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct V2Manifest {
+pub struct Manifest {
     pub format_version: u32,
     pub app_version: String,
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
-    #[serde(default = "default_color_depth")]
-    pub color_depth: String,
+    /// The space colors are mixed in: `srgb` or `linear`.
+    pub blend_space: String,
+    /// How channels are stored: `u8` or `f16`.
+    pub precision: String,
     pub background: String,
     pub active_layer_idx: usize,
     pub next_layer_id: u32,
-    pub layers: Vec<V2LayerMeta>,
+    pub layers: Vec<LayerMeta>,
 }
 
 #[derive(Debug, Clone)]
-pub struct LaminisV2Archive {
-    pub manifest: V2Manifest,
-    /// Map `(layer_id, tx, ty) -> raw Rgba16Float bytes`.
+pub struct Archive {
+    pub manifest: Manifest,
+    /// Map `(layer_id, tx, ty) -> stored bytes`.
     pub tiles: HashMap<(u32, u32, u32), Vec<u8>>,
     pub thumbnail_png: Option<Vec<u8>>,
 }
 
-impl LaminisV2Archive {
-    /// Captures a live GPU `Canvas` into a lossless 16-bit `LaminisV2Archive`.
+impl Manifest {
+    pub fn pixel_format(&self) -> Result<PixelFormat, ProjectError> {
+        let unknown = |what: &str, tag: &str| {
+            ProjectError::InvalidProject(format!("unknown {what} `{tag}`"))
+        };
+        Ok(PixelFormat::new(
+            BlendSpace::from_tag(&self.blend_space)
+                .ok_or_else(|| unknown("blend_space", &self.blend_space))?,
+            Precision::from_tag(&self.precision)
+                .ok_or_else(|| unknown("precision", &self.precision))?,
+        ))
+    }
+}
+
+impl Archive {
+    /// Captures a live GPU `Canvas` into a `Archive`.
     pub fn from_canvas(
         canvas: &mut Canvas,
         device: &wgpu::Device,
@@ -95,7 +106,7 @@ impl LaminisV2Archive {
                 }
             }
 
-            layers_meta.push(V2LayerMeta {
+            layers_meta.push(LayerMeta {
                 id: layer.id,
                 name: layer.name.clone(),
                 is_folder: layer.is_folder(),
@@ -117,17 +128,18 @@ impl LaminisV2Archive {
             &preview_rgba,
             canvas.width,
             canvas.height,
-            &ImageExportOptions::default(),
+            &ImageExportOptions::new(canvas.pixel_format().blend_space),
         )
         .ok();
 
-        let manifest = V2Manifest {
-            format_version: LAMINIS_V2_FORMAT_VERSION,
+        let manifest = Manifest {
+            format_version: FORMAT_VERSION,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             width: canvas.width,
             height: canvas.height,
             dpi: canvas.dpi,
-            color_depth: canvas.color_depth.tag().to_string(),
+            blend_space: canvas.pixel_format().blend_space.tag().to_string(),
+            precision: canvas.pixel_format().precision.tag().to_string(),
             background: background_to_tag(canvas.background).to_string(),
             active_layer_idx: canvas.active_layer_idx,
             next_layer_id: canvas.next_layer_id,
@@ -141,7 +153,7 @@ impl LaminisV2Archive {
         }
     }
 
-    /// Writes this v2 archive to any `Write + Seek` stream.
+    /// Writes this archive to any `Write + Seek` stream.
     pub fn save_to_writer<W: Write + Seek>(&self, writer: W) -> Result<(), ProjectError> {
         let mut zip = ZipWriter::new(writer);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -152,11 +164,7 @@ impl LaminisV2Archive {
         zip.write_all(&manifest_bytes)?;
 
         // 2. Sparse tile payloads
-        let ext = if self.manifest.color_depth == "rgba8" {
-            "u8"
-        } else {
-            "f16"
-        };
+        let ext = &self.manifest.precision;
         for layer in &self.manifest.layers {
             for &[tx, ty] in &layer.tile_coords {
                 if let Some(raw) = self.tiles.get(&(layer.id, tx, ty)) {
@@ -177,7 +185,7 @@ impl LaminisV2Archive {
         Ok(())
     }
 
-    /// Atomically writes this v2 archive to `path` via a temporary sibling file + rename,
+    /// Atomically writes this archive to `path` via a temporary sibling file + rename,
     /// protecting existing files and autosave recovery snapshots against mid-write crashes.
     pub fn save_to_file_atomic<P: AsRef<Path>>(&self, path: P) -> Result<(), ProjectError> {
         let path = path.as_ref();
@@ -196,36 +204,36 @@ impl LaminisV2Archive {
         Ok(())
     }
 
-    /// Reads a v2 archive from any `Read + Seek` stream.
+    /// Reads an archive from any `Read + Seek` stream.
     pub fn load_from_reader<R: Read + Seek>(reader: R) -> Result<Self, ProjectError> {
         let mut archive = ZipArchive::new(reader)?;
-        let manifest: V2Manifest = {
-            let mut file = archive
+        // The version first: another one may have other fields.
+        let json: serde_json::Value = {
+            let file = archive
                 .by_name("manifest.json")
                 .map_err(|_| ProjectError::InvalidProject("Missing manifest.json".into()))?;
-            serde_json::from_reader(&mut file)?
+            serde_json::from_reader(file)?
         };
-        if manifest.format_version != LAMINIS_V2_FORMAT_VERSION {
+        let version = &json["format_version"];
+        if version.as_u64() != Some(FORMAT_VERSION.into()) {
             return Err(ProjectError::InvalidProject(format!(
-                "Expected v2 archive, got version {}",
-                manifest.format_version
+                "unsupported .laminis format {version}"
             )));
         }
+        let manifest: Manifest = serde_json::from_value(json)?;
 
         let mut tiles = HashMap::new();
-        let ext = if manifest.color_depth == "rgba8" {
-            "u8"
-        } else {
-            "f16"
-        };
+        let size = tile_byte_size(manifest.pixel_format()?);
+        let ext = &manifest.precision;
         for layer in &manifest.layers {
             for &[tx, ty] in &layer.tile_coords {
                 let entry = format!("tiles/layer_{}/tile_{}_{}.{}", layer.id, tx, ty, ext);
-                if let Ok(mut f) = archive.by_name(&entry) {
-                    let mut buf = Vec::new();
-                    f.read_to_end(&mut buf)?;
-                    tiles.insert((layer.id, tx, ty), buf);
+                let mut buf = Vec::new();
+                archive.by_name(&entry)?.read_to_end(&mut buf)?;
+                if buf.len() != size {
+                    return Err(ProjectError::InvalidProject(format!("damaged tile {entry}")));
                 }
+                tiles.insert((layer.id, tx, ty), buf);
             }
         }
 
@@ -244,32 +252,44 @@ impl LaminisV2Archive {
         })
     }
 
-    /// Restores this v2 archive losslessly into a live GPU `Canvas`.
+    /// Restores this archive losslessly into a live GPU `Canvas`.
     pub fn restore_into_canvas(
         &self,
         canvas: &mut Canvas,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-    ) {
+    ) -> Result<(), ProjectError> {
+        // Everything that can be wrong, before the canvas is touched
+        let pixel_format = self.manifest.pixel_format()?;
+        let blend_modes = self
+            .manifest
+            .layers
+            .iter()
+            .map(|meta| {
+                BlendMode::from_name(&meta.blend_mode).ok_or_else(|| {
+                    let name = &meta.blend_mode;
+                    ProjectError::InvalidProject(format!("unknown blend mode `{name}`"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let bg = background_from_tag(&self.manifest.background);
-        let depth = CanvasColorDepth::from_tag(&self.manifest.color_depth);
-        canvas.reset_document_with_depth(
+        canvas.reset_document(
             device,
             queue,
             self.manifest.width,
             self.manifest.height,
             self.manifest.dpi,
             bg,
-            depth,
+            pixel_format,
         );
 
         if self.manifest.layers.is_empty() {
-            return;
+            return Ok(());
         }
 
         canvas.layers.clear();
         let mut max_id = 0u32;
-        for meta in &self.manifest.layers {
+        for (meta, blend_mode) in self.manifest.layers.iter().zip(blend_modes) {
             max_id = max_id.max(meta.id);
             let mut layer = if meta.is_folder {
                 let mut f = Layer::new_folder(meta.id, meta.name.clone());
@@ -281,7 +301,7 @@ impl LaminisV2Archive {
             layer.parent_id = meta.parent_id;
             layer.visible = meta.visible;
             layer.opacity = meta.opacity.clamp(0.0, 1.0);
-            layer.blend_mode = BlendMode::from_name(&meta.blend_mode);
+            layer.blend_mode = blend_mode;
             layer.alpha_lock = meta.alpha_lock;
             layer.clip_to_below = meta.clip_to_below;
             layer.reference = meta.reference;
@@ -306,66 +326,30 @@ impl LaminisV2Archive {
             .active_layer_idx
             .min(canvas.layers.len().saturating_sub(1));
         canvas.mark_all_occupied_dirty();
+        Ok(())
     }
 }
 
-/// Saves a live GPU `Canvas` to `path` as an atomic `.laminis` v2 16-bit archive.
-pub fn save_canvas_v2<P: AsRef<Path>>(
+/// Saves a live GPU `Canvas` to `path` as an `.laminis` file, atomically.
+pub fn save_canvas<P: AsRef<Path>>(
     canvas: &mut Canvas,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     path: P,
 ) -> Result<(), ProjectError> {
-    let archive = LaminisV2Archive::from_canvas(canvas, device, queue);
+    let archive = Archive::from_canvas(canvas, device, queue);
     archive.save_to_file_atomic(path)
 }
 
-/// Loads either a `.laminis` v2 (16-bit sparse tiles) OR legacy v1 (`.ora`) project file
-/// directly into `canvas`.
-pub fn load_canvas_from_laminis<P: AsRef<Path>>(
+/// Opens a `.laminis` file into `canvas`.
+pub fn load_canvas<P: AsRef<Path>>(
     canvas: &mut Canvas,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     path: P,
-) -> Result<u32, ProjectError> {
-    let path = path.as_ref();
-    // Peek manifest format_version first
-    let version: u32 = {
-        let file = File::open(path)?;
-        let mut archive = ZipArchive::new(BufReader::new(file))?;
-        let mut mf = archive
-            .by_name("manifest.json")
-            .map_err(|_| ProjectError::InvalidProject("Missing manifest.json".into()))?;
-        let val: serde_json::Value = serde_json::from_reader(&mut mf)?;
-        val.get("format_version")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1) as u32
-    };
-
-    if version >= 2 {
-        let file = File::open(path)?;
-        let v2 = LaminisV2Archive::load_from_reader(BufReader::new(file))?;
-        v2.restore_into_canvas(canvas, device, queue);
-        Ok(version)
-    } else {
-        let v1 = laminis_proj::load_project_from_file(path)?;
-        canvas.reset_document(
-            device,
-            queue,
-            v1.canvas_doc.width,
-            v1.canvas_doc.height,
-            350,
-            CanvasBackground::White,
-        );
-        ora::load_ora_into_canvas(canvas, &v1.canvas_doc, device, queue);
-        canvas.active_layer_idx = v1
-            .manifest
-            .canvas
-            .active_layer_idx
-            .min(canvas.layers.len().saturating_sub(1));
-        canvas.mark_all_occupied_dirty();
-        Ok(1)
-    }
+) -> Result<(), ProjectError> {
+    let file = File::open(path)?;
+    Archive::load_from_reader(BufReader::new(file))?.restore_into_canvas(canvas, device, queue)
 }
 
 pub fn background_to_tag(bg: CanvasBackground) -> &'static str {
@@ -390,24 +374,25 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn v2_archive_preserves_folders_attributes_and_16bit_tiles() {
+    fn an_archive_comes_back_as_it_was() {
         let mut tiles = HashMap::new();
-        let fake_tile = vec![0x3Cu8; 1024]; // synthetic payload
+        let fake_tile = vec![0x3Cu8; tile_byte_size(PixelFormat::new(BlendSpace::Linear, Precision::F16))]; // synthetic payload
         tiles.insert((2, 1, 0), fake_tile.clone());
 
-        let archive = LaminisV2Archive {
-            manifest: V2Manifest {
-                format_version: LAMINIS_V2_FORMAT_VERSION,
+        let archive = Archive {
+            manifest: Manifest {
+                format_version: FORMAT_VERSION,
                 app_version: "0.1.0".into(),
                 width: 2048,
                 height: 2048,
                 dpi: 350,
-                color_depth: "rgba16f".into(),
+                blend_space: "linear".into(),
+                precision: "f16".into(),
                 background: "checker".into(),
                 active_layer_idx: 1,
                 next_layer_id: 11,
                 layers: vec![
-                    V2LayerMeta {
+                    LayerMeta {
                         id: 1,
                         name: "Base".into(),
                         is_folder: false,
@@ -422,7 +407,7 @@ mod tests {
                         locked: false,
                         tile_coords: vec![],
                     },
-                    V2LayerMeta {
+                    LayerMeta {
                         id: 2,
                         name: "Shadow".into(),
                         is_folder: false,
@@ -437,7 +422,7 @@ mod tests {
                         locked: false,
                         tile_coords: vec![[1, 0]],
                     },
-                    V2LayerMeta {
+                    LayerMeta {
                         id: 10,
                         name: "Character".into(),
                         is_folder: true,
@@ -459,9 +444,9 @@ mod tests {
         };
 
         let mut buf = Vec::new();
-        archive.save_to_writer(Cursor::new(&mut buf)).expect("save v2");
+        archive.save_to_writer(Cursor::new(&mut buf)).expect("save");
 
-        let loaded = LaminisV2Archive::load_from_reader(Cursor::new(buf)).expect("load v2");
+        let loaded = Archive::load_from_reader(Cursor::new(buf)).expect("load");
         assert_eq!(loaded.manifest, archive.manifest);
         assert_eq!(loaded.tiles.get(&(2, 1, 0)), Some(&fake_tile));
         assert_eq!(loaded.thumbnail_png, Some(vec![137, 80, 78, 71]));

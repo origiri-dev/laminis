@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 laminis-brush = { workspace = true }
+laminis-color = { workspace = true }
 
 #= Crates.io
 anyhow = { workspace = true }
@@ -12,3 +13,8 @@ bytemuck = { workspace = true }
 glam = { workspace = true }
 lz4_flex = { workspace = true }
 wgpu = { workspace = true }
+
+[dev-dependencies]
+pollster = { workspace = true }
+# A real GPU backend; applications choose their own.
+wgpu = { workspace = true, features = ["vulkan", "dx12", "metal"] }
