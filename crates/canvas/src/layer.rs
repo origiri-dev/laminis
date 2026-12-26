@@ -17,6 +17,25 @@ impl Default for LayerKind {
     }
 }
 
+/// What hides parts of a layer without changing it.
+#[derive(Clone)]
+pub struct LayerMask {
+    /// How much is hidden: the alpha of black. Where there is no tile, the layer shows.
+    pub tiles: SparseTileGrid,
+    /// A mask that is off hides nothing.
+    pub enabled: bool,
+}
+
+/// Which pixels of a layer are meant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum LayerPart {
+    /// What it shows.
+    #[default]
+    Pixels,
+    /// Its [`LayerMask`].
+    Mask,
+}
+
 /// Lightweight snapshot of layer properties for UI models.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerMetadata {
@@ -31,11 +50,14 @@ pub struct LayerMetadata {
     pub clip_to_below: bool,
     pub reference: bool,
     pub locked: bool,
+    /// Whether there is a mask, and if so whether it is on.
+    pub mask_enabled: Option<bool>,
 }
 
 /// A single raster or folder layer backed by sparse `256 × 256` GPU tiles.
 ///
 /// Unpainted tiles and folder nodes occupy zero GPU memory.
+#[derive(Clone)]
 pub struct Layer {
     pub id: u32,
     pub name: String,
@@ -54,6 +76,8 @@ pub struct Layer {
     /// Prevent painting, erasing, or clearing this layer.
     pub locked: bool,
     pub tiles: SparseTileGrid,
+    /// Only a raster layer has one: a folder is not composited as a whole.
+    pub mask: Option<LayerMask>,
 }
 
 impl Layer {
@@ -72,6 +96,7 @@ impl Layer {
             reference: false,
             locked: false,
             tiles: SparseTileGrid::new(),
+            mask: None,
         }
     }
 
@@ -97,9 +122,40 @@ impl Layer {
         }
     }
 
-    /// Clears all tiles in this layer, returning uniquely owned ones to `pool`.
+    /// Clears all pixels of this layer, returning uniquely owned tiles to `pool`.
     pub fn clear(&mut self, pool: &mut TilePool) {
         self.tiles.clear_into_pool(pool);
+    }
+
+    /// The end of the layer: returns the tiles it alone owned to `pool`.
+    pub fn release(mut self, pool: &mut TilePool) {
+        for part in [LayerPart::Pixels, LayerPart::Mask] {
+            if let Some(grid) = self.grid_mut(part) {
+                grid.clear_into_pool(pool);
+            }
+        }
+    }
+
+    pub fn grid(&self, part: LayerPart) -> Option<&SparseTileGrid> {
+        match part {
+            LayerPart::Pixels => Some(&self.tiles),
+            LayerPart::Mask => self.mask.as_ref().map(|mask| &mask.tiles),
+        }
+    }
+
+    pub fn grid_mut(&mut self, part: LayerPart) -> Option<&mut SparseTileGrid> {
+        match part {
+            LayerPart::Pixels => Some(&mut self.tiles),
+            LayerPart::Mask => self.mask.as_mut().map(|mask| &mut mask.tiles),
+        }
+    }
+
+    /// The tiles of its mask, if that hides anything.
+    pub fn hiding(&self) -> Option<&SparseTileGrid> {
+        self.mask
+            .as_ref()
+            .filter(|mask| mask.enabled && !mask.tiles.is_empty())
+            .map(|mask| &mask.tiles)
     }
 
     pub fn metadata(&self) -> LayerMetadata {
@@ -115,6 +171,7 @@ impl Layer {
             clip_to_below: self.clip_to_below,
             reference: self.reference,
             locked: self.locked,
+            mask_enabled: self.mask.as_ref().map(|mask| mask.enabled),
         }
     }
 }

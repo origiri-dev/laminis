@@ -10,8 +10,8 @@
 
 use std::collections::HashMap;
 
-use crate::layer::Layer;
-use crate::tile::{TileCoord, TilePool, TileSlot, TileTexture};
+use crate::layer::{Layer, LayerMask, LayerPart};
+use crate::tile::{SparseTileGrid, TileCoord, TilePool, TileSlot, TileTexture};
 
 /// Default cap on total GPU tile handles retained across `undo_stack` before offloading.
 const DEFAULT_MAX_HISTORY_TILES: usize = 512;
@@ -36,41 +36,83 @@ impl LayerOrder {
     }
 }
 
-/// The tiles one layer had.
+/// The tiles one part of a layer had.
 pub struct TileChange {
     pub layer_id: u32,
+    pub part: LayerPart,
     pub tiles: Vec<(TileCoord, Option<TileSlot>)>,
 }
 
 /// The layers there were.
-struct OrderChange {
-    order: LayerOrder,
+pub(crate) struct OrderChange {
+    pub order: LayerOrder,
     /// The layers of `order` that are not in the document now.
-    detached: Vec<Layer>,
+    pub detached: Vec<Layer>,
 }
 
-/// One undo/redo step: what to put back, tiles, layers or both.
+/// The mask a layer had.
+pub(crate) struct MaskChange {
+    pub layer_id: u32,
+    pub mask: Option<LayerMask>,
+}
+
+/// The size the canvas had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CanvasSize {
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+}
+
+/// The canvas as it was at another size: all of its pixels.
+pub(crate) struct SizeChange {
+    pub size: CanvasSize,
+    pub grids: Vec<(u32, LayerPart, SparseTileGrid)>,
+}
+
+/// One undo/redo step: everything to put back.
 #[derive(Default)]
-struct HistoryEntry {
-    order: Option<OrderChange>,
-    tiles: Option<TileChange>,
+pub(crate) struct HistoryEntry {
+    pub order: Option<OrderChange>,
+    pub size: Option<SizeChange>,
+    pub mask: Option<MaskChange>,
+    pub tiles: Option<TileChange>,
+}
+
+/// The document a step is applied to.
+pub(crate) struct Document<'a> {
+    pub layers: &'a mut Vec<Layer>,
+    pub active_idx: &'a mut usize,
+    pub size: CanvasSize,
 }
 
 /// What an undo or redo changed.
-pub struct HistoryApplied {
+pub(crate) struct HistoryApplied {
     /// The tiles swapped in one layer.
     pub tiles: Vec<TileCoord>,
-    /// Whether layers were added, removed or moved.
+    /// Whether layers or masks were added, removed or moved.
     pub layers_changed: bool,
+    /// The size the canvas has now, if that changed.
+    pub size: Option<CanvasSize>,
+}
+
+fn find(layers: &mut [Layer], id: u32) -> Option<&mut Layer> {
+    layers.iter_mut().find(|layer| layer.id == id)
 }
 
 impl HistoryEntry {
     /// Puts the step's state into the document. Returns the step that reverses it.
-    fn apply(self, layers: &mut Vec<Layer>, active_idx: &mut usize) -> (Self, HistoryApplied) {
+    fn apply(self, document: Document<'_>) -> (Self, HistoryApplied) {
+        let Document {
+            layers,
+            active_idx,
+            size,
+        } = document;
         let mut inverse = Self::default();
         let mut applied = HistoryApplied {
             tiles: Vec::new(),
             layers_changed: false,
+            size: None,
         };
         if let Some(OrderChange { order, detached }) = self.order {
             let now = LayerOrder::of(layers, *active_idx);
@@ -95,26 +137,73 @@ impl HistoryEntry {
             });
             applied.layers_changed = true;
         }
-        if let Some(TileChange { layer_id, tiles }) = self.tiles
-            && let Some(layer) = layers.iter_mut().find(|l| l.id == layer_id)
+        if let Some(change) = self.size {
+            let mut grids = Vec::with_capacity(change.grids.len());
+            for (id, part, grid) in change.grids {
+                if let Some(now) = find(layers, id).and_then(|layer| layer.grid_mut(part)) {
+                    grids.push((id, part, std::mem::replace(now, grid)));
+                }
+            }
+            inverse.size = Some(SizeChange { size, grids });
+            applied.size = Some(change.size);
+        }
+        if let Some(MaskChange { layer_id, mask }) = self.mask
+            && let Some(layer) = find(layers, layer_id)
+        {
+            inverse.mask = Some(MaskChange {
+                layer_id,
+                mask: std::mem::replace(&mut layer.mask, mask),
+            });
+            applied.layers_changed = true;
+        }
+        if let Some(TileChange {
+            layer_id,
+            part,
+            tiles,
+        }) = self.tiles
+            && let Some(grid) = find(layers, layer_id).and_then(|layer| layer.grid_mut(part))
         {
             applied.tiles = tiles.iter().map(|(coord, _)| *coord).collect();
             inverse.tiles = Some(TileChange {
                 layer_id,
-                tiles: layer.tiles.swap_tiles(tiles),
+                part,
+                tiles: grid.swap_tiles(tiles),
             });
         }
         (inverse, applied)
     }
 
+    /// The whole grids it holds, besides single tiles.
+    fn grids_mut(&mut self) -> impl Iterator<Item = &mut SparseTileGrid> {
+        let detached = self.order.iter_mut().flat_map(|change| &mut change.detached);
+        let layers = detached.flat_map(|layer| {
+            let mask = layer.mask.as_mut().map(|mask| &mut mask.tiles);
+            std::iter::once(&mut layer.tiles).chain(mask)
+        });
+        let sized = self.size.iter_mut().flat_map(|change| &mut change.grids);
+        let masks = self.mask.iter_mut().filter_map(|change| change.mask.as_mut());
+        layers
+            .chain(sized.map(|(_, _, grid)| grid))
+            .chain(masks.map(|mask| &mut mask.tiles))
+    }
+
     fn gpu_tile_count(&self) -> usize {
         let is_gpu = |slot: &TileSlot| matches!(slot, TileSlot::Gpu(_));
-        let swapped = self.tiles.iter().flat_map(|change| &change.tiles);
+        let count = |grid: &SparseTileGrid| grid.iter().count();
+        let single = self.tiles.iter().flat_map(|change| &change.tiles);
         let detached = self.order.iter().flat_map(|change| &change.detached);
-        swapped
+        let sized = self.size.iter().flat_map(|change| &change.grids);
+        let masks = self.mask.iter().filter_map(|change| change.mask.as_ref());
+        single
             .filter(|(_, slot)| slot.as_ref().is_some_and(is_gpu))
             .count()
-            + detached.map(|layer| layer.tiles.iter().count()).sum::<usize>()
+            + detached
+                .map(|layer| {
+                    count(&layer.tiles) + layer.mask.as_ref().map_or(0, |mask| count(&mask.tiles))
+                })
+                .sum::<usize>()
+            + sized.map(|(_, _, grid)| count(grid)).sum::<usize>()
+            + masks.map(|mask| count(&mask.tiles)).sum::<usize>()
     }
 
     /// Replaces its GPU tiles by what `compress_fn` makes of them. Returns how many there were.
@@ -130,13 +219,13 @@ impl HistoryEntry {
                 offloaded += 1;
             }
         }
-        for layer in self.order.iter_mut().flat_map(|change| &mut change.detached) {
-            let coords: Vec<TileCoord> = layer.tiles.iter().map(|(coord, _)| coord).collect();
+        for grid in self.grids_mut() {
+            let coords: Vec<TileCoord> = grid.iter().map(|(coord, _)| coord).collect();
             for coord in coords {
-                let replacement = layer.tiles.get(coord).and_then(|tex| compress_fn(tex));
+                let replacement = grid.get(coord).and_then(|tex| compress_fn(tex));
                 let old = match replacement {
-                    Some(slot) => layer.tiles.insert_slot(coord, slot),
-                    None => layer.tiles.remove_slot(coord),
+                    Some(slot) => grid.insert_slot(coord, slot),
+                    None => grid.remove_slot(coord),
                 };
                 pool.release_slot_opt(old);
                 offloaded += 1;
@@ -145,12 +234,12 @@ impl HistoryEntry {
         offloaded
     }
 
-    fn release(self, pool: &mut TilePool) {
+    fn release(mut self, pool: &mut TilePool) {
+        for grid in self.grids_mut() {
+            grid.clear_into_pool(pool);
+        }
         for (_, slot) in self.tiles.into_iter().flat_map(|change| change.tiles) {
             pool.release_slot_opt(slot);
-        }
-        for mut layer in self.order.into_iter().flat_map(|change| change.detached) {
-            layer.clear(pool);
         }
     }
 }
@@ -208,43 +297,29 @@ impl HistoryManager {
     pub fn push_tiles(
         &mut self,
         layer_id: u32,
+        part: LayerPart,
         tiles: Vec<(TileCoord, Option<TileSlot>)>,
         pool: &mut TilePool,
     ) {
         if tiles.is_empty() {
             return;
         }
+        let tiles = Some(TileChange {
+            layer_id,
+            part,
+            tiles,
+        });
         self.push(
             HistoryEntry {
-                order: None,
-                tiles: Some(TileChange { layer_id, tiles }),
-            },
-            pool,
-        );
-    }
-
-    /// Records a change of which layers there are or of their order: the order before it, the
-    /// layers it took out of the document, and the tiles it changed in a layer that stayed.
-    pub fn push_layers(
-        &mut self,
-        before: LayerOrder,
-        removed: Vec<Layer>,
-        tiles: Option<TileChange>,
-        pool: &mut TilePool,
-    ) {
-        self.push(
-            HistoryEntry {
-                order: Some(OrderChange {
-                    order: before,
-                    detached: removed,
-                }),
                 tiles,
+                ..Default::default()
             },
             pool,
         );
     }
 
-    fn push(&mut self, entry: HistoryEntry, pool: &mut TilePool) {
+    /// Records a step, and forgets the undone ones.
+    pub(crate) fn push(&mut self, entry: HistoryEntry, pool: &mut TilePool) {
         if self.undo_stack.len() >= self.max_steps {
             self.undo_stack.remove(0).release(pool);
         }
@@ -280,23 +355,15 @@ impl HistoryManager {
     }
 
     /// Undoes the latest step.
-    pub fn undo(
-        &mut self,
-        layers: &mut Vec<Layer>,
-        active_idx: &mut usize,
-    ) -> Option<HistoryApplied> {
-        let (inverse, applied) = self.undo_stack.pop()?.apply(layers, active_idx);
+    pub(crate) fn undo(&mut self, document: Document<'_>) -> Option<HistoryApplied> {
+        let (inverse, applied) = self.undo_stack.pop()?.apply(document);
         self.redo_stack.push(inverse);
         Some(applied)
     }
 
     /// Redoes the latest undone step.
-    pub fn redo(
-        &mut self,
-        layers: &mut Vec<Layer>,
-        active_idx: &mut usize,
-    ) -> Option<HistoryApplied> {
-        let (inverse, applied) = self.redo_stack.pop()?.apply(layers, active_idx);
+    pub(crate) fn redo(&mut self, document: Document<'_>) -> Option<HistoryApplied> {
+        let (inverse, applied) = self.redo_stack.pop()?.apply(document);
         self.undo_stack.push(inverse);
         Some(applied)
     }
@@ -320,6 +387,7 @@ mod tests {
 
         history.push_tiles(
             1,
+            LayerPart::Pixels,
             vec![
                 (TileCoord::new(0, 0), Some(TileSlot::Solid([1.0, 0.0, 0.0, 1.0]))),
                 (TileCoord::new(1, 0), Some(TileSlot::Solid([1.0, 0.0, 0.0, 1.0]))),

@@ -6,10 +6,11 @@ struct TileBlendUniforms {
     opacity: f32,
     blend_mode: u32,
     scratch_mode: u32, // 0 = none, 1 = normal, 2 = erase, 3 = normal + alpha_lock, 4 = in place of the layer
-    flags: u32,        // bit 0: has_clip_mask, bit 1: solid_src
+    flags: u32,        // bit 0: has_clip_mask, bit 1: solid_src, bit 2: has_mask, bit 3: scratch is on the mask
     solid_color: vec4<f32>,
     scratch_opacity: f32,  // of the whole live stroke
     scratch_wet_edge: f32, // of the whole live stroke
+    hidden: f32,           // by the layer's mask, where that is one value
 };
 
 @group(0) @binding(0) var<uniform> u_blend: TileBlendUniforms;
@@ -18,6 +19,7 @@ struct TileBlendUniforms {
 @group(0) @binding(3) var t_scratch: texture_2d<f32>;
 @group(0) @binding(4) var s_tile: sampler;
 @group(0) @binding(5) var t_clip_mask: texture_2d<f32>;
+@group(0) @binding(6) var t_mask: texture_2d<f32>;
 
 struct VertexOutput {
     @builtin(position) pos: vec4<f32>,
@@ -51,7 +53,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     );
     let clip_sample = textureSample(t_clip_mask, s_tile, in.uv);
 
-    if (u_blend.scratch_mode == 1u) {
+    // How much the layer's mask hides, as the stroke leaves it
+    var hidden = u_blend.hidden;
+    let sampled_mask = textureSample(t_mask, s_tile, in.uv).a;
+    if ((u_blend.flags & 4u) != 0u) {
+        hidden = sampled_mask;
+    }
+    let on_mask = (u_blend.flags & 8u) != 0u;
+    if (on_mask) {
+        if (u_blend.scratch_mode == 1u) {
+            hidden = sc.a + hidden * (1.0 - sc.a);
+        } else if (u_blend.scratch_mode == 2u) {
+            hidden = hidden * (1.0 - sc.a);
+        } else if (u_blend.scratch_mode == 4u) {
+            hidden = sc.a + hidden * (1.0 - u_blend.scratch_opacity);
+        }
+    } else if (u_blend.scratch_mode == 1u) {
         // Normal live stroke preview (Source-Over)
         src = sc + src * (1.0 - clamp(sc.a, 0.0, 1.0));
     } else if (u_blend.scratch_mode == 2u) {
@@ -68,7 +85,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     // Premultiplied opacity scaling
-    src = src * u_blend.opacity;
+    src = src * u_blend.opacity * (1.0 - clamp(hidden, 0.0, 1.0));
 
     // Clip to below: modulate premultiplied src by clipping base alpha
     if ((u_blend.flags & 1u) != 0u) {

@@ -14,9 +14,12 @@ use crate::filter::{
 };
 use crate::flood_fill::{FillReference, FillSettings, compute_flood_fill_mask};
 use crate::guides::{CanvasGuides, ShapeKind, generate_shape_outline_dabs};
-use crate::history::{HistoryApplied, HistoryManager, LayerOrder, TileChange};
+use crate::history::{
+    CanvasSize, Document, HistoryApplied, HistoryEntry, HistoryManager, LayerOrder, MaskChange,
+    OrderChange, TileChange,
+};
 use crate::layer::{
-    Layer, LayerMetadata, effective_opacity, effective_visibility, is_effectively_locked,
+    Layer, LayerMetadata, LayerPart, effective_opacity, effective_visibility, is_effectively_locked,
 };
 use crate::retouch::{RetouchDab, RetouchTiles, dab_reach};
 use crate::scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
@@ -31,7 +34,7 @@ use crate::transform::CanvasTransform;
 use crate::transform_session::{TransformParams, TransformSession};
 
 /// How many tiles one readback buffer holds at most: 32 MiB of 16-bit tiles.
-const READBACK_TILES: usize = 64;
+pub(crate) const READBACK_TILES: usize = 64;
 
 /// Central 2D GPU-accelerated sparse-tile canvas engine.
 ///
@@ -44,7 +47,7 @@ pub struct Canvas {
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
-    pixel_format: PixelFormat,
+    pub(crate) pixel_format: PixelFormat,
     display_format: wgpu::TextureFormat,
     pub layers: Vec<Layer>,
     pub active_layer_idx: usize,
@@ -66,9 +69,11 @@ pub struct Canvas {
     pub filter_session: Option<FilterSession>,
     pub guides: CanvasGuides,
     /// Cached per-tile composited results across all visible layers (+ active scratch).
-    composite_tiles: SparseTileGrid,
+    pub(crate) composite_tiles: SparseTileGrid,
     /// Tiles whose cached composite needs recomputation.
-    dirty_tiles: HashSet<TileCoord>,
+    pub(crate) dirty_tiles: HashSet<TileCoord>,
+    /// The layer whose mask is edited instead of its pixels while it is the active one.
+    pub(crate) mask_edited: Option<u32>,
     /// Tiles touched by the active in-flight stroke (for invalidation on cancel/commit).
     active_stroke_tiles: HashSet<TileCoord>,
     /// Where the last dab of a smear was, on each side of the symmetry ruler.
@@ -125,6 +130,7 @@ impl Canvas {
             guides: CanvasGuides::default(),
             composite_tiles: SparseTileGrid::new(),
             dirty_tiles: HashSet::new(),
+            mask_edited: None,
             active_stroke_tiles: HashSet::new(),
             smear_from: Vec::new(),
         }
@@ -193,15 +199,39 @@ impl Canvas {
         LayerOrder::of(&self.layers, self.active_layer_idx)
     }
 
+    pub(crate) fn record(&mut self, entry: HistoryEntry) {
+        self.history.push(entry, &mut self.tile_pool);
+    }
+
+    /// What painting changes on the active layer.
+    pub(crate) fn target_part(&self) -> LayerPart {
+        if self.is_editing_mask() {
+            LayerPart::Mask
+        } else {
+            LayerPart::Pixels
+        }
+    }
+
+    /// The tiles painting changes.
+    fn target_grid(&self) -> &SparseTileGrid {
+        let layer = &self.layers[self.active_layer_idx];
+        layer.grid(self.target_part()).unwrap_or(&layer.tiles)
+    }
+
+    /// Whether painting keeps the outline of what is there. Only pixels have one.
+    pub(crate) fn keeps_alpha(&self) -> bool {
+        self.active_layer().alpha_lock && self.target_part() == LayerPart::Pixels
+    }
+
     /// Makes what changed since `before` one undo step.
-    fn record_layers(
-        &mut self,
-        before: LayerOrder,
-        removed: Vec<Layer>,
-        tiles: Option<TileChange>,
-    ) {
-        self.history
-            .push_layers(before, removed, tiles, &mut self.tile_pool);
+    fn record_layers(&mut self, before: LayerOrder, removed: Vec<Layer>) {
+        self.record(HistoryEntry {
+            order: Some(OrderChange {
+                order: before,
+                detached: removed,
+            }),
+            ..Default::default()
+        });
     }
 
     /// Adds a new empty sparse raster layer above the active layer (or inside it if active is a folder).
@@ -223,7 +253,7 @@ impl Canvas {
         };
         self.layers.insert(insert_idx, layer);
         self.active_layer_idx = insert_idx;
-        self.record_layers(before, Vec::new(), None);
+        self.record_layers(before, Vec::new());
         id
     }
 
@@ -239,7 +269,7 @@ impl Canvas {
         let insert_idx = (self.active_layer_idx + 1).min(self.layers.len());
         self.layers.insert(insert_idx, folder);
         self.active_layer_idx = insert_idx;
-        self.record_layers(before, Vec::new(), None);
+        self.record_layers(before, Vec::new());
         id
     }
 
@@ -306,7 +336,7 @@ impl Canvas {
         if self.active_layer_idx >= self.layers.len() {
             self.active_layer_idx = self.layers.len() - 1;
         }
-        self.record_layers(before, removed, None);
+        self.record_layers(before, removed);
         self.mark_all_occupied_dirty();
         true
     }
@@ -354,6 +384,7 @@ impl Canvas {
                 reference: false,
                 locked: src.locked,
                 tiles: src.tiles.clone(), // O(1) Arc refcount increment per tile!
+                mask: src.mask.clone(),
             });
         }
 
@@ -363,7 +394,7 @@ impl Canvas {
             self.layers.insert(insert_pos + offset, cloned);
         }
         self.active_layer_idx = (insert_pos + subtree.len() - 1).min(self.layers.len() - 1);
-        self.record_layers(before, Vec::new(), None);
+        self.record_layers(before, Vec::new());
         self.mark_all_occupied_dirty();
         true
     }
@@ -384,21 +415,33 @@ impl Canvas {
         }
 
         let before = self.layer_order();
-        let mut lower_change = None;
+        // Both masks become part of the pixels; undo brings back the layers with them.
+        let upper_with_mask = self.layers[index].clone();
+        self.bake_mask(index, device, queue);
+        self.layers[index].mask = None;
+        let lower = &self.layers[index - 1];
+        let mut lower_coords: HashSet<TileCoord> = self.layers[index].tiles.coords().collect();
+        if lower.hiding().is_some() {
+            lower_coords.extend(lower.tiles.coords());
+        }
+        let lower_coords: Vec<TileCoord> = lower_coords.into_iter().collect();
+        let lower_change = TileChange {
+            layer_id: lower.id,
+            part: LayerPart::Pixels,
+            tiles: lower.tiles.snapshot_tiles(&lower_coords),
+        };
+        self.bake_mask(index - 1, device, queue);
+        let lower_mask = self.layers[index - 1].mask.take().map(|mask| MaskChange {
+            layer_id: self.layers[index - 1].id,
+            mask: Some(mask),
+        });
         let upper_opacity = self.layers[index].opacity;
         let upper_blend = self.layers[index].blend_mode;
         let upper_clipped = self.layers[index].clip_to_below;
         let upper_coords: Vec<TileCoord> = self.layers[index].tiles.coords().collect();
 
         if !upper_coords.is_empty() && upper_opacity > 0.001 {
-            // 1. CoW snapshot of the lower target layer
-            let lower = &self.layers[index - 1];
-            lower_change = Some(TileChange {
-                layer_id: lower.id,
-                tiles: lower.tiles.snapshot_tiles(&upper_coords),
-            });
-
-            // 2. GPU-blend each occupied upper tile onto the lower layer in a dedicated encoder
+            // GPU-blend each occupied upper tile onto the lower layer in a dedicated encoder
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Merge Down Encoder"),
             });
@@ -429,10 +472,17 @@ impl Canvas {
             queue.submit(Some(encoder.finish()));
         }
 
-        // 3. Remove upper layer
-        let upper = self.layers.remove(index);
+        self.layers.remove(index).release(&mut self.tile_pool);
         self.active_layer_idx = index - 1;
-        self.record_layers(before, vec![upper], lower_change);
+        self.record(HistoryEntry {
+            order: Some(OrderChange {
+                order: before,
+                detached: vec![upper_with_mask],
+            }),
+            mask: lower_mask,
+            tiles: Some(lower_change),
+            ..Default::default()
+        });
         self.mark_all_occupied_dirty();
         true
     }
@@ -481,7 +531,7 @@ impl Canvas {
         let before = self.layer_order();
         self.layers.push(merged);
         self.active_layer_idx = self.layers.len() - 1;
-        self.record_layers(before, Vec::new(), None);
+        self.record_layers(before, Vec::new());
         self.mark_all_occupied_dirty();
         id
     }
@@ -548,7 +598,7 @@ impl Canvas {
         if let Some(new_active) = self.layers.iter().position(|l| l.id == active_id) {
             self.active_layer_idx = new_active;
         }
-        self.record_layers(before, Vec::new(), None);
+        self.record_layers(before, Vec::new());
         self.mark_all_occupied_dirty();
         true
     }
@@ -571,6 +621,9 @@ impl Canvas {
         if index >= self.layers.len() || is_effectively_locked(&self.layers, index) {
             return false;
         }
+        if index == self.active_layer_idx && self.is_editing_mask() {
+            return self.hide_all();
+        }
         let coords: Vec<TileCoord> = self.layers[index].tiles.coords().collect();
         if coords.is_empty() {
             return false;
@@ -578,7 +631,7 @@ impl Canvas {
         let layer_id = self.layers[index].id;
         let snapshot = self.layers[index].tiles.snapshot_tiles(&coords);
         self.history
-            .push_tiles(layer_id, snapshot, &mut self.tile_pool);
+            .push_tiles(layer_id, LayerPart::Pixels, snapshot, &mut self.tile_pool);
         self.layers[index].clear(&mut self.tile_pool);
         self.mark_tiles_dirty(coords);
         true
@@ -662,8 +715,18 @@ impl Canvas {
         self.layers.iter().map(|l| l.metadata()).collect()
     }
 
-    /// Starts a stroke.
-    pub fn begin_stroke(&mut self, style: StrokeStyle) {
+    /// Starts a stroke, on the active layer's mask if that is edited: there, painting shows
+    /// what the mask hid, and erasing hides.
+    pub fn begin_stroke(&mut self, mut style: StrokeStyle) {
+        self.scratch.part = self.target_part();
+        if self.scratch.part == LayerPart::Mask {
+            style.mode = match style.mode {
+                StrokeBlendMode::Normal => StrokeBlendMode::Erase,
+                StrokeBlendMode::Erase => StrokeBlendMode::Normal,
+                StrokeBlendMode::Retouch => StrokeBlendMode::Retouch,
+            };
+            style.wet_edge = 0.0;
+        }
         self.scratch.style = style;
         self.smudge_engine.clear();
         self.smear_from.clear();
@@ -681,6 +744,10 @@ impl Canvas {
     ) {
         match self.scratch.style.mode {
             StrokeBlendMode::Erase => self.render_dabs(device, queue, encoder, dabs),
+            // A mask has no color to mix with
+            StrokeBlendMode::Normal if self.scratch.part == LayerPart::Mask => {
+                self.render_dabs(device, queue, encoder, dabs);
+            }
             StrokeBlendMode::Retouch => {
                 self.render_retouch(device, queue, encoder, dabs, brush.effect);
             }
@@ -730,7 +797,7 @@ impl Canvas {
             if self.scratch.tiles.contains(coord) {
                 continue;
             }
-            let layer_tile = self.layers[self.active_layer_idx].tiles.get(coord).cloned();
+            let layer_tile = self.target_grid().get(coord).cloned();
             let tile =
                 self.scratch
                     .tiles
@@ -746,6 +813,7 @@ impl Canvas {
         self.active_stroke_tiles.extend(&coords);
         self.dirty_tiles.extend(&coords);
 
+        let alpha_lock = self.keeps_alpha();
         let layer = &self.layers[self.active_layer_idx];
         let targets: Vec<(TileCoord, &TileTexture)> = coords
             .iter()
@@ -756,12 +824,12 @@ impl Canvas {
             encoder,
             &RetouchTiles {
                 scratch: &self.scratch.tiles,
-                layer: &layer.tiles,
+                layer: layer.grid(self.scratch.part).unwrap_or(&layer.tiles),
                 targets: &targets,
             },
             &retouches,
             effect,
-            layer.alpha_lock,
+            alpha_lock,
             (self.width, self.height),
         );
     }
@@ -940,7 +1008,8 @@ impl Canvas {
 
         let style = self.scratch.style;
         let mode = style.mode;
-        let alpha_lock = self.layers[self.active_layer_idx].alpha_lock;
+        let alpha_lock = self.keeps_alpha();
+        let part = self.scratch.part;
         if (alpha_lock && mode == StrokeBlendMode::Erase) || !self.can_paint_active_layer() {
             self.scratch.clear(&mut self.tile_pool);
             return;
@@ -948,11 +1017,9 @@ impl Canvas {
         let layer_id = self.layers[self.active_layer_idx].id;
 
         // 1. Zero-copy CoW snapshot of pre-stroke tiles into undo history
-        let snapshot = self.layers[self.active_layer_idx]
-            .tiles
-            .snapshot_tiles(&coords);
+        let snapshot = self.target_grid().snapshot_tiles(&coords);
         self.history
-            .push_tiles(layer_id, snapshot, &mut self.tile_pool);
+            .push_tiles(layer_id, part, snapshot, &mut self.tile_pool);
 
         // 2. Bake each scratch tile into a uniquely owned layer tile
         for &coord in &coords {
@@ -961,16 +1028,14 @@ impl Canvas {
             };
             // Erasing or alpha-locked painting on an already-empty tile is a no-op
             if (mode == StrokeBlendMode::Erase || alpha_lock)
-                && !self.layers[self.active_layer_idx].tiles.contains(coord)
+                && !self.target_grid().contains(coord)
             {
                 continue;
             }
-            let layer_tile = self.layers[self.active_layer_idx].tiles.make_writable(
-                coord,
-                device,
-                encoder,
-                &mut self.tile_pool,
-            );
+            let Some(grid) = self.layers[self.active_layer_idx].grid_mut(part) else {
+                continue;
+            };
+            let layer_tile = grid.make_writable(coord, device, encoder, &mut self.tile_pool);
             self.composite_pipeline.commit_scratch_tile(
                 device,
                 encoder,
@@ -994,27 +1059,34 @@ impl Canvas {
         self.scratch.clear(&mut self.tile_pool);
     }
 
-    /// Undoes the latest step: swaps tiles back, and layers that were added, removed or moved.
+    /// Undoes the latest step: swaps back tiles, masks, the size of the canvas, and layers
+    /// that were added, removed or moved.
     /// Not during a stroke, a transform or a filter.
-    pub fn undo(&mut self) -> bool {
+    pub fn undo(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         if self.is_editing() {
             return false;
         }
-        let applied = self
-            .history
-            .undo(&mut self.layers, &mut self.active_layer_idx);
-        self.show_applied(applied)
+        let document = Document {
+            size: self.size(),
+            layers: &mut self.layers,
+            active_idx: &mut self.active_layer_idx,
+        };
+        let applied = self.history.undo(document);
+        self.show_applied(applied, device, queue)
     }
 
     /// Redoes the latest undone step, as [`Self::undo`] does.
-    pub fn redo(&mut self) -> bool {
+    pub fn redo(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         if self.is_editing() {
             return false;
         }
-        let applied = self
-            .history
-            .redo(&mut self.layers, &mut self.active_layer_idx);
-        self.show_applied(applied)
+        let document = Document {
+            size: self.size(),
+            layers: &mut self.layers,
+            active_idx: &mut self.active_layer_idx,
+        };
+        let applied = self.history.redo(document);
+        self.show_applied(applied, device, queue)
     }
 
     /// Whether an edit is in progress on the active layer.
@@ -1024,10 +1096,26 @@ impl Canvas {
             || !self.active_stroke_tiles.is_empty()
     }
 
-    fn show_applied(&mut self, applied: Option<HistoryApplied>) -> bool {
+    pub(crate) fn size(&self) -> CanvasSize {
+        CanvasSize {
+            width: self.width,
+            height: self.height,
+            dpi: self.dpi,
+        }
+    }
+
+    fn show_applied(
+        &mut self,
+        applied: Option<HistoryApplied>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> bool {
         let Some(applied) = applied else {
             return false;
         };
+        if let Some(size) = applied.size {
+            self.set_size(size, device, queue);
+        }
         self.dirty_tiles.extend(applied.tiles);
         if applied.layers_changed {
             self.mark_all_occupied_dirty();
@@ -1063,50 +1151,90 @@ impl Canvas {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
-        let Some(layer) = self.layers.get(layer_idx) else {
+        self.restore_tiles(layer_idx, device, queue, |slot| match slot {
+            TileSlot::Gpu(_) => false,
+            TileSlot::Solid(_) => solids,
+            TileSlot::Compressed(_) => true,
+        });
+    }
+
+    /// Brings the tiles of a layer and its mask onto the GPU that `wanted` says.
+    fn restore_tiles(
+        &mut self,
+        layer_idx: usize,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        wanted: impl Fn(&TileSlot) -> bool,
+    ) {
+        for part in [LayerPart::Pixels, LayerPart::Mask] {
+            let Some(grid) = self.layers.get(layer_idx).and_then(|l| l.grid(part)) else {
+                continue;
+            };
+            let away: Vec<(TileCoord, TileSlot)> = grid
+                .iter_slots()
+                .filter(|(_, slot)| wanted(slot))
+                .map(|(coord, slot)| (coord, slot.clone()))
+                .collect();
+            let restored: Vec<(TileCoord, TileSlot)> = away
+                .into_iter()
+                .map(|(coord, slot)| {
+                    let bytes = self.read_slot_raw(device, queue, &slot);
+                    let tile = self.tile_pool.acquire_uninitialized(device);
+                    tile.upload(queue, self.pixel_format, &bytes);
+                    (coord, TileSlot::Gpu(Arc::new(tile)))
+                })
+                .collect();
+            self.store_differently(layer_idx, part, restored.into_iter().map(|(c, s)| (c, Some(s))));
+        }
+    }
+
+    /// Puts the same pixels into a layer in another form; `None` for transparent ones.
+    fn store_differently(
+        &mut self,
+        layer_idx: usize,
+        part: LayerPart,
+        slots: impl Iterator<Item = (TileCoord, Option<TileSlot>)>,
+    ) {
+        let Some(grid) = self.layers[layer_idx].grid_mut(part) else {
             return;
         };
-        let away: Vec<(TileCoord, TileSlot)> = layer
-            .tiles
-            .iter_slots()
-            .filter(|(_, slot)| match slot {
-                TileSlot::Gpu(_) => false,
-                TileSlot::Solid(_) => solids,
-                TileSlot::Compressed(_) => true,
-            })
-            .map(|(coord, slot)| (coord, slot.clone()))
-            .collect();
-        let version = layer.tiles.version();
-        for (coord, slot) in away {
-            let bytes = self.read_slot_raw(device, queue, &slot);
-            let tile = self.tile_pool.acquire_uninitialized(device);
-            tile.upload(queue, self.pixel_format, &bytes);
-            self.layers[layer_idx].tiles.insert(coord, Arc::new(tile));
+        let version = grid.version();
+        for (coord, slot) in slots {
+            let old = match slot {
+                Some(slot) => grid.insert_slot(coord, slot),
+                None => grid.remove_slot(coord),
+            };
+            self.tile_pool.release_slot_opt(old);
         }
-        self.layers[layer_idx].tiles.keep_version(version);
+        grid.keep_version(version);
+    }
+
+    /// The GPU tiles of a part of a layer, as they would be stored away from it.
+    fn stored_away(
+        &self,
+        layer_idx: usize,
+        part: LayerPart,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Vec<(TileCoord, Option<TileSlot>)> {
+        let grid = self.layers.get(layer_idx).and_then(|l| l.grid(part));
+        grid.into_iter()
+            .flat_map(|grid| grid.iter())
+            .map(|(coord, tile)| {
+                let raw = self.read_tile_raw(device, queue, tile.as_ref());
+                (coord, compress_raw_tile(self.pixel_format, &raw))
+            })
+            .collect()
     }
 
     /// Offloads all GPU tiles on `layer_idx` into `Empty`, `Solid`, or LZ4 `Compressed` CPU slots.
     pub fn offload_layer(&mut self, layer_idx: usize, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if layer_idx >= self.layers.len() {
-            return;
+        for part in [LayerPart::Pixels, LayerPart::Mask] {
+            let stored = self.stored_away(layer_idx, part, device, queue);
+            if !stored.is_empty() {
+                self.store_differently(layer_idx, part, stored.into_iter());
+            }
         }
-        let gpu_coords: Vec<(TileCoord, Arc<TileTexture>)> = self.layers[layer_idx]
-            .tiles
-            .iter()
-            .map(|(c, t)| (c, t.clone()))
-            .collect();
-        let version = self.layers[layer_idx].tiles.version();
-        for (coord, tile) in gpu_coords {
-            let raw = self.read_tile_raw(device, queue, tile.as_ref());
-            let replacement = compress_raw_tile(self.pixel_format, &raw);
-            let old = match replacement {
-                Some(slot) => self.layers[layer_idx].tiles.insert_slot(coord, slot),
-                None => self.layers[layer_idx].tiles.remove_slot(coord),
-            };
-            self.tile_pool.release_slot_opt(old);
-        }
-        self.layers[layer_idx].tiles.keep_version(version);
     }
 
     /// Offloads every layer and shrinks the tile pool (for background document tabs).
@@ -1130,28 +1258,11 @@ impl Canvas {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
-        if layer_idx >= self.layers.len() {
-            return;
-        }
-        let gpu_coords: Vec<(TileCoord, Arc<TileTexture>)> = self.layers[layer_idx]
-            .tiles
-            .iter()
-            .map(|(c, t)| (c, t.clone()))
-            .collect();
-        for (coord, tile) in gpu_coords {
-            let raw = self.read_tile_raw(device, queue, tile.as_ref());
-            match compress_raw_tile(self.pixel_format, &raw) {
-                None => {
-                    let old = self.layers[layer_idx].tiles.remove_slot(coord);
-                    self.tile_pool.release_slot_opt(old);
-                }
-                Some(TileSlot::Solid(c)) => {
-                    let old = self.layers[layer_idx]
-                        .tiles
-                        .insert_slot(coord, TileSlot::Solid(c));
-                    self.tile_pool.release_slot_opt(old);
-                }
-                Some(TileSlot::Compressed(_)) | Some(TileSlot::Gpu(_)) => {}
+        for part in [LayerPart::Pixels, LayerPart::Mask] {
+            let mut stored = self.stored_away(layer_idx, part, device, queue);
+            stored.retain(|(_, slot)| !matches!(slot, Some(TileSlot::Compressed(_))));
+            if !stored.is_empty() {
+                self.store_differently(layer_idx, part, stored.into_iter());
             }
         }
     }
@@ -1349,22 +1460,24 @@ impl Canvas {
         );
     }
 
-    /// Pictures of layers by themselves, without their opacity and blending, no larger than
+    /// Pictures of layers by themselves, without their opacity, blending and mask, or of their
+    /// masks, no larger than
     /// `max_size` pixels: every pixel is the average of those of the canvas it stands for. Waits
     /// for the GPU once. What a layer looks like changes with its tiles' version only.
     pub fn layer_thumbnails(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layer_indices: &[usize],
+        parts: &[(usize, LayerPart)],
         max_size: u32,
     ) -> Vec<LayerThumbnail> {
         let reduction = reduction(self.width, self.height, max_size);
         let mut borrowed: Vec<Arc<TileTexture>> = Vec::new();
-        let mut layers = Vec::with_capacity(layer_indices.len());
-        for &index in layer_indices {
+        let mut layers = Vec::with_capacity(parts.len());
+        for &(index, part) in parts {
             let mut tiles = Vec::new();
-            for (coord, slot) in self.layers[index].tiles.iter_slots() {
+            let grid = self.layers[index].grid(part);
+            for (coord, slot) in grid.into_iter().flat_map(|grid| grid.iter_slots()) {
                 let tile = if let TileSlot::Gpu(tile) = slot {
                     tile.clone()
                 } else {
@@ -1505,7 +1618,7 @@ impl Canvas {
     }
 
     /// The working values of a stored tile, wherever it is kept.
-    fn slot_pixels(
+    pub(crate) fn slot_pixels(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1520,43 +1633,68 @@ impl Canvas {
     }
 
     /// The working values of one tile of a layer; transparent where it has none.
-    fn layer_tile_pixels(
+    pub(crate) fn layer_tile_pixels(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_idx: usize,
+        part: LayerPart,
+        coord: TileCoord,
+    ) -> Vec<[f32; 4]> {
+        match self.layers[layer_idx].grid(part).and_then(|g| g.get_slot(coord)) {
+            Some(slot) => self.slot_pixels(device, queue, slot),
+            None => vec![[0.0; 4]; TILE_PIXELS],
+        }
+    }
+
+    /// The working values of one tile of a layer as its mask leaves them.
+    pub(crate) fn shown_tile_pixels(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layer_idx: usize,
         coord: TileCoord,
     ) -> Vec<[f32; 4]> {
-        match self.layers[layer_idx].tiles.get_slot(coord) {
-            Some(slot) => self.slot_pixels(device, queue, slot),
-            None => vec![[0.0; 4]; TILE_PIXELS],
+        let mut pixels = self.layer_tile_pixels(device, queue, layer_idx, LayerPart::Pixels, coord);
+        let hiding = self.layers[layer_idx].hiding();
+        if let Some(slot) = hiding.and_then(|grid| grid.get_slot(coord)) {
+            for (pixel, mask) in pixels.iter_mut().zip(self.slot_pixels(device, queue, slot)) {
+                *pixel = pixel.map(|c| c * (1.0 - mask[3]));
+            }
         }
+        pixels
     }
 
     /// Replaces one tile of a layer. A transparent tile is not kept.
-    fn put_layer_tile(
+    pub(crate) fn put_layer_tile(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layer_idx: usize,
+        part: LayerPart,
         coord: TileCoord,
         pixels: &[[f32; 4]],
     ) {
-        let old = if pixels.iter().any(|p| p[3] > 0.0) {
+        let slot = if pixels.iter().any(|p| p[3] > 0.0) {
             let tile = self.tile_pool.acquire_uninitialized(device);
             tile.upload(queue, self.pixel_format, &self.pixel_format.encode(pixels));
-            let slot = TileSlot::Gpu(Arc::new(tile));
-            self.layers[layer_idx].tiles.insert_slot(coord, slot)
+            Some(TileSlot::Gpu(Arc::new(tile)))
         } else {
-            self.layers[layer_idx].tiles.remove_slot(coord)
+            None
         };
-        self.tile_pool.release_slot_opt(old);
+        if let Some(grid) = self.layers[layer_idx].grid_mut(part) {
+            let old = match slot {
+                Some(slot) => grid.insert_slot(coord, slot),
+                None => grid.remove_slot(coord),
+            };
+            self.tile_pool.release_slot_opt(old);
+        }
         self.dirty_tiles.insert(coord);
     }
 
     /// Where a tile's pixels are on the canvas: `(index in the tile, x, y)`,
     /// without the part of the tile past the canvas's edges.
-    fn tile_area(&self, coord: TileCoord) -> impl Iterator<Item = (usize, u32, u32)> + use<> {
+    pub(crate) fn tile_area(&self, coord: TileCoord) -> impl Iterator<Item = (usize, u32, u32)> + use<> {
         let (ox, oy) = coord.pixel_origin();
         let w = self.width.saturating_sub(ox).min(TILE_SIZE);
         let h = self.height.saturating_sub(oy).min(TILE_SIZE);
@@ -1619,7 +1757,7 @@ impl Canvas {
         out
     }
 
-    /// Reads an individual sparse layer back as straight sRGB RGBA8 pixels (for `.ora` / PNG).
+    /// Reads an individual layer back as straight sRGB RGBA8 pixels, as its mask leaves them.
     pub fn read_layer_pixels(
         &self,
         layer_idx: usize,
@@ -1631,8 +1769,8 @@ impl Canvas {
             return out;
         };
         let space = self.pixel_format.blend_space;
-        for (coord, slot) in layer.tiles.iter_slots() {
-            let pixels = self.slot_pixels(device, queue, slot);
+        for coord in layer.tiles.coords() {
+            let pixels = self.shown_tile_pixels(device, queue, layer_idx, coord);
             for (at, x, y) in self.tile_area(coord) {
                 let idx = ((y * self.width + x) * 4) as usize;
                 out[idx..idx + 4].copy_from_slice(&space.leave_u8(pixels[at]));
@@ -1670,12 +1808,12 @@ impl Canvas {
                 let rgba = std::array::from_fn(|c| rgba_data[idx + c]);
                 pixels[at] = space.enter_u8(rgba);
             }
-            self.put_layer_tile(device, queue, layer_idx, coord, &pixels);
+            self.put_layer_tile(device, queue, layer_idx, LayerPart::Pixels, coord, &pixels);
         }
     }
 
     /// Every tile of the canvas.
-    fn grid_coords(&self) -> Vec<TileCoord> {
+    pub(crate) fn grid_coords(&self) -> Vec<TileCoord> {
         let (width, height) = (self.width as f32, self.height as f32);
         tiles_for_rect(0.0, 0.0, width, height, self.width, self.height)
     }
@@ -1777,32 +1915,12 @@ impl Canvas {
         if !self.selection.active {
             return self.clear_layer(self.active_layer_idx);
         }
-        let idx = self.active_layer_idx;
-        let existing_coords: Vec<TileCoord> = self.layers[idx].tiles.coords().collect();
-        if existing_coords.is_empty() {
-            return false;
-        }
-        let layer_id = self.layers[idx].id;
-        let snapshot = self.layers[idx].tiles.snapshot_tiles(&existing_coords);
-        self.history
-            .push_tiles(layer_id, snapshot, &mut self.tile_pool);
-
-        let coords: Vec<TileCoord> = self.layers[idx].tiles.coords().collect();
-        for coord in coords {
-            let mut pixels = self.layer_tile_pixels(device, queue, idx, coord);
-            let mut changed = false;
-            for (at, x, y) in self.tile_area(coord) {
-                if self.selection.is_selected(x, y) {
-                    pixels[at] = [0.0; 4];
-                    changed = true;
-                }
-            }
-            if changed {
-                self.put_layer_tile(device, queue, idx, coord, &pixels);
-            }
-        }
-        self.mark_all_occupied_dirty();
-        true
+        // On a mask, what is deleted is hidden
+        let (coords, deleted) = match self.target_part() {
+            LayerPart::Pixels => (self.active_layer().tiles.coords().collect(), [0.0; 4]),
+            LayerPart::Mask => (self.grid_coords(), [0.0, 0.0, 0.0, 1.0]),
+        };
+        self.edit_area(device, queue, coords, |_, _, _| deleted)
     }
 
     /// Reads an RGBA8 buffer without paper backdrop for Flood Fill / Magic Wand boundary detection.
@@ -1871,12 +1989,12 @@ impl Canvas {
             let mut stack = vec![[0.0f32; 4]; TILE_PIXELS];
             let mut occupied = false;
             for &li in &active_indices {
-                let Some(slot) = self.layers[li].tiles.get_slot(coord) else {
+                if !self.layers[li].tiles.contains(coord) {
                     continue;
-                };
+                }
                 occupied = true;
                 let opacity = effective_opacity(&self.layers, li);
-                let pixels = self.slot_pixels(device, queue, slot);
+                let pixels = self.shown_tile_pixels(device, queue, li, coord);
                 for (below, pixel) in stack.iter_mut().zip(pixels) {
                     *below = over(pixel.map(|c| c * opacity), *below);
                 }
@@ -1928,10 +2046,6 @@ impl Canvas {
             return false;
         };
 
-        let idx = self.active_layer_idx;
-        let alpha_lock = self.layers[idx].alpha_lock;
-        let layer_id = self.layers[idx].id;
-
         // Collect all tile coordinates touched by the fill mask so CoW Undo snapshots only those tiles
         let tiles_x = self.width.div_ceil(TILE_SIZE);
         let tiles_y = self.height.div_ceil(TILE_SIZE);
@@ -1961,31 +2075,13 @@ impl Canvas {
             return false;
         }
 
-        // Push zero-copy CoW snapshot into undo history
-        let snapshot = self.layers[idx].tiles.snapshot_tiles(&affected_coords);
-        self.history
-            .push_tiles(layer_id, snapshot, &mut self.tile_pool);
-
-        let space = self.pixel_format.blend_space;
-        let fill = space.enter(fill_color.map(|c| c.clamp(0.0, 1.0)));
-        let [r, g, b, _] = fill_color;
-        let opaque = space.enter([r, g, b, 1.0]);
-        for &coord in &affected_coords {
-            let mut pixels = self.layer_tile_pixels(device, queue, idx, coord);
-            for (at, x, y) in self.tile_area(coord) {
-                if mask[(y * self.width + x) as usize] == 0 {
-                    continue;
-                }
-                pixels[at] = if alpha_lock {
-                    let alpha = pixels[at][3];
-                    opaque.map(|c| c * alpha)
-                } else {
-                    fill
-                };
-            }
-            self.put_layer_tile(device, queue, idx, coord, &pixels);
-        }
-        true
+        // A color without opacity takes away what is there
+        let [r, g, b, a] = fill_color;
+        let paint = self.pixel_format.blend_space.enter([r, g, b, 1.0]);
+        let width = self.width;
+        self.paint_area(device, queue, affected_coords, a <= 0.0, |x, y| {
+            (mask[(y * width + x) as usize] > 0).then_some(paint)
+        })
     }
 
     pub fn is_transforming(&self) -> bool {
@@ -2007,7 +2103,7 @@ impl Canvas {
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (self.width, self.height, 0, 0);
         let mut base = HashMap::new();
         for coord in coords {
-            let pixels = self.layer_tile_pixels(device, queue, idx, coord);
+            let pixels = self.layer_tile_pixels(device, queue, idx, LayerPart::Pixels, coord);
             let mut lifts = false;
             for (at, x, y) in self.tile_area(coord) {
                 if pixels[at][3] > 0.0 && self.lifts(x, y) {
@@ -2056,7 +2152,7 @@ impl Canvas {
     }
 
     /// Whether an edit of the active layer takes the pixel at `(x, y)`.
-    fn lifts(&self, x: u32, y: u32) -> bool {
+    pub(crate) fn lifts(&self, x: u32, y: u32) -> bool {
         !self.selection.active || self.selection.is_selected(x, y)
     }
 
@@ -2089,7 +2185,14 @@ impl Canvas {
             if landing.contains(&coord) {
                 session.render_onto(coord, &mut pixels);
             }
-            self.put_layer_tile(device, queue, session.layer_index, coord, &pixels);
+            self.put_layer_tile(
+                device,
+                queue,
+                session.layer_index,
+                LayerPart::Pixels,
+                coord,
+                &pixels,
+            );
         }
         session.shown = landing;
         self.transform_session = Some(session);
@@ -2103,6 +2206,7 @@ impl Canvas {
         };
         self.history.push_tiles(
             session.layer_id,
+            LayerPart::Pixels,
             session.original_tiles,
             &mut self.tile_pool,
         );
@@ -2234,6 +2338,7 @@ impl Canvas {
         };
         self.history.push_tiles(
             session.layer_id,
+            LayerPart::Pixels,
             session.original_snapshot,
             &mut self.tile_pool,
         );
@@ -2384,28 +2489,10 @@ impl Canvas {
         let mut affected_coords: Vec<TileCoord> = affected_set.into_iter().collect();
         affected_coords.sort_unstable();
 
-        let idx = self.active_layer_idx;
-        let alpha_lock = self.layers[idx].alpha_lock;
-        if alpha_lock && erase {
-            return false;
-        }
-
-        let layer_id = self.layers[idx].id;
-        let snapshot = self.layers[idx].tiles.snapshot_tiles(&affected_coords);
-        self.history
-            .push_tiles(layer_id, snapshot, &mut self.tile_pool);
-
-        let src_a_base = (brush_settings.color[3] * brush_settings.opacity).clamp(0.0, 1.0);
-        let [r, g, b, _] = brush_settings.color;
+        let [r, g, b, a] = brush_settings.color;
+        let opacity = (a * brush_settings.opacity).clamp(0.0, 1.0);
         let paint = self.pixel_format.blend_space.enter([r, g, b, 1.0]);
-
-        for &coord in &affected_coords {
-            let mut tile_px = self.layer_tile_pixels(device, queue, idx, coord);
-            let mut modified = false;
-            for (at, cx, cy) in self.tile_area(coord) {
-                if !self.lifts(cx, cy) {
-                    continue;
-                }
+        self.paint_area(device, queue, affected_coords, erase, |cx, cy| {
                 let pt = Vec2::new(cx as f32 + 0.5, cy as f32 + 0.5);
                 let mut min_sd = f32::MAX;
                 for q_pt in sym.inverse_points(pt, w_f, h_f) {
@@ -2429,32 +2516,9 @@ impl Canvas {
                     min_sd = min_sd.min(sd);
                 }
 
-                let cov = (0.5 - min_sd).clamp(0.0, 1.0);
-                if cov <= 0.001 {
-                    continue;
-                }
-
-                let eff_a = cov * src_a_base;
-                let below = tile_px[at];
-                tile_px[at] = if erase {
-                    below.map(|c| c * (1.0 - eff_a))
-                } else if alpha_lock {
-                    if below[3] <= 1e-5 {
-                        continue;
-                    }
-                    let paint = paint.map(|c| c * below[3]);
-                    std::array::from_fn(|c| paint[c] * eff_a + below[c] * (1.0 - eff_a))
-                } else {
-                    over(paint.map(|c| c * eff_a), below)
-                };
-                modified = true;
-            }
-
-            if modified {
-                self.put_layer_tile(device, queue, idx, coord, &tile_px);
-            }
-        }
-        true
+                let coverage = (0.5 - min_sd).clamp(0.0, 1.0);
+                (coverage > 0.001).then(|| paint.map(|c| c * coverage * opacity))
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -2482,8 +2546,9 @@ impl Canvas {
         self.history.clear(&mut self.tile_pool);
         self.scratch.clear(&mut self.tile_pool);
         self.active_stroke_tiles.clear();
-        for mut l in self.layers.drain(..) {
-            l.clear(&mut self.tile_pool);
+        self.mask_edited = None;
+        for layer in self.layers.drain(..) {
+            layer.release(&mut self.tile_pool);
         }
         self.composite_tiles.clear_into_pool(&mut self.tile_pool);
         self.dirty_tiles.clear();
@@ -2551,7 +2616,7 @@ impl Canvas {
     }
 
     /// Reads several tiles back, waiting for the GPU once.
-    fn read_tiles_bytes(
+    pub(crate) fn read_tiles_bytes(
         format: PixelFormat,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2606,12 +2671,13 @@ impl Canvas {
         out
     }
 
-    /// Uploads raw tile bytes (`256 × 256 × bpp`) directly into `layer_idx` at `coord`.
+    /// Uploads raw tile bytes (`256 × 256 × bpp`) directly into a part of `layer_idx` at `coord`.
     pub fn write_tile_raw(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layer_idx: usize,
+        part: LayerPart,
         coord: TileCoord,
         raw_bytes: &[u8],
     ) {
@@ -2620,7 +2686,9 @@ impl Canvas {
         }
         let tile = self.tile_pool.acquire_uninitialized(device);
         tile.upload(queue, self.pixel_format, raw_bytes);
-        if let Some(old) = self.layers[layer_idx].tiles.insert(coord, Arc::new(tile)) {
+        if let Some(grid) = self.layers[layer_idx].grid_mut(part)
+            && let Some(old) = grid.insert(coord, Arc::new(tile))
+        {
             self.tile_pool.release(old);
         }
         self.dirty_tiles.insert(coord);

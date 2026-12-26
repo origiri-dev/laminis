@@ -2,6 +2,7 @@
 
 use laminis_brush::{BrushEffect, BrushSettings};
 
+use crate::layer::LayerPart;
 use crate::tile::{SparseTileGrid, TilePool};
 
 /// How an active stroke combines with the target layer.
@@ -63,6 +64,8 @@ impl StrokeStyle {
 pub struct ScratchBuffer {
     pub tiles: SparseTileGrid,
     pub style: StrokeStyle,
+    /// What of the layer the stroke is on.
+    pub part: LayerPart,
 }
 
 impl ScratchBuffer {
@@ -70,6 +73,7 @@ impl ScratchBuffer {
         Self {
             tiles: SparseTileGrid::new(),
             style: StrokeStyle::default(),
+            part: LayerPart::Pixels,
         }
     }
 
@@ -81,6 +85,7 @@ impl ScratchBuffer {
     pub fn clear(&mut self, pool: &mut TilePool) {
         self.tiles.clear_into_pool(pool);
         self.style = StrokeStyle::default();
+        self.part = LayerPart::Pixels;
     }
 }
 

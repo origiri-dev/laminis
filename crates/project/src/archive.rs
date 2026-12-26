@@ -5,17 +5,19 @@
 //! - `tiles/layer_<id>/tile_<tx>_<ty>.<precision>`: the pixels of each occupied
 //!   `256 × 256` tile exactly as stored: premultiplied, 8-bit sRGB-encoded or
 //!   16-bit float in the document's blend space (`laminis_color::PixelFormat`).
+//! - `tiles/layer_<id>/mask_<tx>_<ty>.<precision>`: the tiles of a layer's mask, stored alike;
+//!   their alpha is how much is hidden.
 //! - `thumbnail.png`: the flattened picture, sRGB.
 //!
-//! An archive of another `format_version` is refused.
+//! Format 4 added masks; format 3 is read as one without. Any other is refused.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
-use laminis_canvas::layer::Layer;
-use laminis_canvas::{Canvas, CanvasBackground, TileCoord, tile::tile_byte_size};
+use laminis_canvas::layer::{Layer, LayerMask, LayerPart};
+use laminis_canvas::{Canvas, CanvasBackground, SparseTileGrid, TileCoord, tile::tile_byte_size};
 use laminis_color::{BlendMode, BlendSpace, PixelFormat, Precision};
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
@@ -24,7 +26,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::error::ProjectError;
 use crate::image_export::{ImageExportOptions, export_canvas_to_png};
 
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
+/// The oldest format that is still read.
+const OLDEST_FORMAT: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LayerMeta {
@@ -42,7 +46,41 @@ pub struct LayerMeta {
     pub locked: bool,
     /// Coordinates `[tx, ty]` of occupied sparse `256 × 256` tiles for this layer.
     pub tile_coords: Vec<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<MaskMeta>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaskMeta {
+    pub enabled: bool,
+    /// Coordinates `[tx, ty]` of the tiles that hide something.
+    pub tile_coords: Vec<[u32; 2]>,
+}
+
+impl LayerMeta {
+    /// The tiles of the layer and its mask, each with its name within the archive.
+    fn tile_entries<'a>(
+        &'a self,
+        ext: &'a str,
+    ) -> impl Iterator<Item = (TileKey, String)> + 'a {
+        let masks = self.mask.iter().flat_map(|mask| &mask.tile_coords);
+        let pixels = self.tile_coords.iter().map(|at| (LayerPart::Pixels, at));
+        let id = self.id;
+        pixels
+            .chain(masks.map(|at| (LayerPart::Mask, at)))
+            .map(move |(part, &[tx, ty])| {
+                let kind = match part {
+                    LayerPart::Pixels => "tile",
+                    LayerPart::Mask => "mask",
+                };
+                let entry = format!("tiles/layer_{id}/{kind}_{tx}_{ty}.{ext}");
+                ((id, part, tx, ty), entry)
+            })
+    }
+}
+
+/// Which tile: `(layer id, part, tx, ty)`.
+pub type TileKey = (u32, LayerPart, u32, u32);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
@@ -64,8 +102,8 @@ pub struct Manifest {
 #[derive(Debug, Clone)]
 pub struct Archive {
     pub manifest: Manifest,
-    /// Map `(layer_id, tx, ty) -> stored bytes`.
-    pub tiles: HashMap<(u32, u32, u32), Vec<u8>>,
+    /// The stored bytes of each tile.
+    pub tiles: HashMap<TileKey, Vec<u8>>,
     pub thumbnail_png: Option<Vec<u8>>,
 }
 
@@ -94,17 +132,23 @@ impl Archive {
         let mut tiles = HashMap::new();
 
         for layer in &canvas.layers {
-            let mut coords: Vec<TileCoord> = layer.tiles.coords().collect();
-            coords.sort_unstable();
-
-            let mut coord_pairs = Vec::with_capacity(coords.len());
-            for coord in coords {
-                if let Some(slot) = layer.tiles.get_slot(coord) {
-                    let raw = canvas.read_slot_raw(device, queue, slot);
-                    tiles.insert((layer.id, coord.tx, coord.ty), raw);
-                    coord_pairs.push([coord.tx, coord.ty]);
-                }
-            }
+            let mut store = |part, grid: &SparseTileGrid| {
+                let mut coords: Vec<TileCoord> = grid.coords().collect();
+                coords.sort_unstable();
+                coords.retain(|&coord| {
+                    let raw = grid.get_slot(coord).map(|slot| canvas.read_slot_raw(device, queue, slot));
+                    raw.is_some_and(|raw| {
+                        tiles.insert((layer.id, part, coord.tx, coord.ty), raw);
+                        true
+                    })
+                });
+                coords.iter().map(|coord| [coord.tx, coord.ty]).collect::<Vec<_>>()
+            };
+            let tile_coords = store(LayerPart::Pixels, &layer.tiles);
+            let mask = layer.mask.as_ref().map(|mask| MaskMeta {
+                enabled: mask.enabled,
+                tile_coords: store(LayerPart::Mask, &mask.tiles),
+            });
 
             layers_meta.push(LayerMeta {
                 id: layer.id,
@@ -119,7 +163,8 @@ impl Archive {
                 clip_to_below: layer.clip_to_below,
                 reference: layer.reference,
                 locked: layer.locked,
-                tile_coords: coord_pairs,
+                tile_coords,
+                mask,
             });
         }
 
@@ -166,9 +211,8 @@ impl Archive {
         // 2. Sparse tile payloads
         let ext = &self.manifest.precision;
         for layer in &self.manifest.layers {
-            for &[tx, ty] in &layer.tile_coords {
-                if let Some(raw) = self.tiles.get(&(layer.id, tx, ty)) {
-                    let entry = format!("tiles/layer_{}/tile_{}_{}.{}", layer.id, tx, ty, ext);
+            for (key, entry) in layer.tile_entries(ext) {
+                if let Some(raw) = self.tiles.get(&key) {
                     zip.start_file(entry, opts)?;
                     zip.write_all(raw)?;
                 }
@@ -215,7 +259,8 @@ impl Archive {
             serde_json::from_reader(file)?
         };
         let version = &json["format_version"];
-        if version.as_u64() != Some(FORMAT_VERSION.into()) {
+        let readable = u64::from(OLDEST_FORMAT)..=u64::from(FORMAT_VERSION);
+        if !version.as_u64().is_some_and(|version| readable.contains(&version)) {
             return Err(ProjectError::InvalidProject(format!(
                 "unsupported .laminis format {version}"
             )));
@@ -226,14 +271,13 @@ impl Archive {
         let size = tile_byte_size(manifest.pixel_format()?);
         let ext = &manifest.precision;
         for layer in &manifest.layers {
-            for &[tx, ty] in &layer.tile_coords {
-                let entry = format!("tiles/layer_{}/tile_{}_{}.{}", layer.id, tx, ty, ext);
+            for (key, entry) in layer.tile_entries(ext) {
                 let mut buf = Vec::new();
                 archive.by_name(&entry)?.read_to_end(&mut buf)?;
                 if buf.len() != size {
                     return Err(ProjectError::InvalidProject(format!("damaged tile {entry}")));
                 }
-                tiles.insert((layer.id, tx, ty), buf);
+                tiles.insert(key, buf);
             }
         }
 
@@ -306,6 +350,10 @@ impl Archive {
             layer.clip_to_below = meta.clip_to_below;
             layer.reference = meta.reference;
             layer.locked = meta.locked;
+            layer.mask = meta.mask.as_ref().map(|mask| LayerMask {
+                tiles: SparseTileGrid::new(),
+                enabled: mask.enabled,
+            });
             canvas.layers.push(layer);
         }
 
@@ -313,9 +361,10 @@ impl Archive {
             if meta.is_folder {
                 continue;
             }
-            for &[tx, ty] in &meta.tile_coords {
-                if let Some(raw) = self.tiles.get(&(meta.id, tx, ty)) {
-                    canvas.write_tile_raw(device, queue, li, TileCoord::new(tx, ty), raw);
+            for ((id, part, tx, ty), _) in meta.tile_entries(&self.manifest.precision) {
+                if let Some(raw) = self.tiles.get(&(id, part, tx, ty)) {
+                    let coord = TileCoord::new(tx, ty);
+                    canvas.write_tile_raw(device, queue, li, part, coord, raw);
                 }
             }
         }
@@ -377,7 +426,7 @@ mod tests {
     fn an_archive_comes_back_as_it_was() {
         let mut tiles = HashMap::new();
         let fake_tile = vec![0x3Cu8; tile_byte_size(PixelFormat::new(BlendSpace::Linear, Precision::F16))]; // synthetic payload
-        tiles.insert((2, 1, 0), fake_tile.clone());
+        tiles.insert((2, LayerPart::Mask, 1, 0), fake_tile.clone());
 
         let archive = Archive {
             manifest: Manifest {
@@ -406,6 +455,7 @@ mod tests {
                         reference: true,
                         locked: false,
                         tile_coords: vec![],
+                        mask: None,
                     },
                     LayerMeta {
                         id: 2,
@@ -420,7 +470,11 @@ mod tests {
                         clip_to_below: true,
                         reference: false,
                         locked: false,
-                        tile_coords: vec![[1, 0]],
+                        tile_coords: vec![],
+                        mask: Some(MaskMeta {
+                            enabled: true,
+                            tile_coords: vec![[1, 0]],
+                        }),
                     },
                     LayerMeta {
                         id: 10,
@@ -436,6 +490,7 @@ mod tests {
                         reference: false,
                         locked: true,
                         tile_coords: vec![],
+                        mask: None,
                     },
                 ],
             },
@@ -448,7 +503,7 @@ mod tests {
 
         let loaded = Archive::load_from_reader(Cursor::new(buf)).expect("load");
         assert_eq!(loaded.manifest, archive.manifest);
-        assert_eq!(loaded.tiles.get(&(2, 1, 0)), Some(&fake_tile));
+        assert_eq!(loaded.tiles.get(&(2, LayerPart::Mask, 1, 0)), Some(&fake_tile));
         assert_eq!(loaded.thumbnail_png, Some(vec![137, 80, 78, 71]));
     }
 }

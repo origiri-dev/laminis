@@ -7,7 +7,7 @@ use laminis_brush::{
     builtin_tip_textures,
 };
 use laminis_canvas::{
-    BrushPreviewer, Canvas, FillSettings, PixelFormat, StrokeStyle, TILE_SIZE, TileCoord, TileSlot,
+    BrushPreviewer, Canvas, FillSettings, Gradient, GradientKind, LayerPart, PixelFormat, SelectionMode, StrokeStyle, TILE_SIZE, TileCoord, TileSlot,
 };
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
@@ -155,9 +155,9 @@ impl Doc {
     fn there_and_back(&mut self, before: impl Fn(&Self), after: impl Fn(&Self)) {
         after(self);
         for _ in 0..2 {
-            assert!(self.canvas.undo());
+            assert!(self.canvas.undo(&self.device, &self.queue));
             before(self);
-            assert!(self.canvas.redo());
+            assert!(self.canvas.redo(&self.device, &self.queue));
             after(self);
         }
     }
@@ -178,7 +178,7 @@ fn a_mixing_brush_picks_up_what_is_on_the_layer() {
         doc.assert_color(0, GREEN);
 
         // What undo brought back
-        assert!(doc.canvas.undo() && doc.canvas.undo());
+        assert!(doc.canvas.undo(&doc.device, &doc.queue) && doc.canvas.undo(&doc.device, &doc.queue));
         doc.submit(|doc, encoder| doc.stroke(encoder, BLUE, 1, 0.0, 1.0));
         doc.assert_color(0, RED);
 
@@ -263,24 +263,24 @@ fn layers_come_and_go_with_undo() {
         },
         |d| assert_eq!((d.names(), d.canvas.active_layer_idx), (vec!["Layer 1"], 0)),
     );
-    assert!(doc.canvas.undo() && doc.canvas.undo());
+    assert!(doc.canvas.undo(&doc.device, &doc.queue) && doc.canvas.undo(&doc.device, &doc.queue));
     doc.assert_color(1, NOTHING);
-    assert!(doc.canvas.undo());
+    assert!(doc.canvas.undo(&doc.device, &doc.queue));
     assert_eq!(doc.names(), ["Layer 1"]);
-    assert!(doc.canvas.undo());
+    assert!(doc.canvas.undo(&doc.device, &doc.queue));
     doc.assert_color(0, NOTHING);
     for _ in 0..4 {
-        assert!(doc.canvas.redo());
+        assert!(doc.canvas.redo(&doc.device, &doc.queue));
     }
-    assert!(!doc.canvas.redo());
-    assert!(doc.canvas.undo());
+    assert!(!doc.canvas.redo(&doc.device, &doc.queue));
+    assert!(doc.canvas.undo(&doc.device, &doc.queue));
     doc.assert_color(1, GREEN);
 
     // Put away while removed
     assert!(doc.canvas.remove_layer(1));
     doc.canvas.offload_all_layers(&doc.device, &doc.queue);
     assert_eq!(doc.canvas.history.undo_gpu_tile_count(), 0);
-    assert!(doc.canvas.undo());
+    assert!(doc.canvas.undo(&doc.device, &doc.queue));
     let slot = doc.canvas.layers[1].tiles.get_slot(TileCoord::new(1, 1));
     assert!(matches!(slot, Some(TileSlot::Compressed(_))));
     doc.assert_color(1, GREEN);
@@ -303,7 +303,7 @@ fn moving_copying_and_merging_layers_is_one_step_each() {
         |d| assert_eq!(d.names(), ["Layer 1", "above", "folder"]),
         |d| assert_eq!(d.names(), ["above", "Layer 1", "folder"]),
     );
-    assert!(doc.canvas.undo());
+    assert!(doc.canvas.undo(&doc.device, &doc.queue));
     doc.canvas.layers[1].parent_id = folder;
     assert!(doc.canvas.reorder_layer(0, 1));
     doc.there_and_back(
@@ -312,7 +312,7 @@ fn moving_copying_and_merging_layers_is_one_step_each() {
     );
 
     // A folder goes and comes back with what is in it
-    assert!(doc.canvas.undo());
+    assert!(doc.canvas.undo(&doc.device, &doc.queue));
     assert!(doc.canvas.remove_layer(2));
     doc.there_and_back(
         |d| {
@@ -321,13 +321,13 @@ fn moving_copying_and_merging_layers_is_one_step_each() {
         },
         |d| assert_eq!(d.names(), ["Layer 1"]),
     );
-    assert!(doc.canvas.undo());
+    assert!(doc.canvas.undo(&doc.device, &doc.queue));
     assert!(doc.canvas.duplicate_layer(2));
     doc.there_and_back(
         |d| assert_eq!(d.canvas.layers.len(), 3),
         |d| assert_eq!(d.canvas.layers.len(), 5),
     );
-    assert!(doc.canvas.undo());
+    assert!(doc.canvas.undo(&doc.device, &doc.queue));
 
     // Merged down: both layers as they were
     assert!(doc.canvas.merge_down(&doc.device, &doc.queue, 1));
@@ -373,7 +373,7 @@ fn a_finger_drags_the_paint_across_tiles() {
             let row = doc.row();
             assert_near(row[AT as usize + 40], RED, "dragged");
             assert_near(row[AT as usize + 70], BLUE, "beyond the stroke");
-            assert!(doc.canvas.undo());
+            assert!(doc.canvas.undo(&doc.device, &doc.queue));
             assert_near(doc.row()[AT as usize + 40], BLUE, "undone");
         }
         for row in &rows[1..] {
@@ -503,7 +503,7 @@ fn thumbnails_show_each_layer_and_follow_its_changes() {
         // Storing tiles differently changes nothing
         doc.canvas.offload_layer(0, &doc.device, &doc.queue);
         assert_eq!(versions(&doc), painted);
-        let pictures = doc.canvas.layer_thumbnails(&doc.device, &doc.queue, &[0, 1], 64);
+        let pictures = doc.canvas.layer_thumbnails(&doc.device, &doc.queue, &[(0, LayerPart::Pixels), (1, LayerPart::Pixels)], 64);
         assert_eq!(versions(&doc), painted);
 
         let pixel = |n: usize, x: usize, y: usize| {
@@ -518,7 +518,246 @@ fn thumbnails_show_each_layer_and_follow_its_changes() {
         assert_near(pixel(1, 32, 32), GREEN, "the dab");
         assert_near(pixel(1, 4, 4), NOTHING, "around it");
 
-        assert!(doc.canvas.undo());
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
         assert_ne!(versions(&doc).1, painted.1);
+    }
+}
+
+/// Nothing hidden, half hidden or all: what a red layer looks like then.
+fn shown(amount: f32) -> [f32; 4] {
+    [1.0, 0.0, 0.0, amount]
+}
+
+impl Doc {
+    /// Straight sRGB of a pixel of a layer, as its mask leaves it.
+    fn at(&self, layer: usize, x: u32, y: u32) -> [f32; 4] {
+        let pixels = self.canvas.read_layer_pixels(layer, &self.device, &self.queue);
+        let at = ((y * self.canvas.width + x) * 4) as usize;
+        std::array::from_fn(|c| f32::from(pixels[at + c]) / 255.0)
+    }
+
+    /// A pixel of the whole picture on a transparent background.
+    fn seen(&mut self, x: u32, y: u32) -> [f32; 4] {
+        self.canvas.background = laminis_canvas::CanvasBackground::Checkerboard;
+        self.canvas.mark_all_occupied_dirty();
+        let pixels = self.canvas.export_preview_pixels(&self.device, &self.queue);
+        let at = ((y * self.canvas.width + x) * 4) as usize;
+        std::array::from_fn(|c| f32::from(pixels[at + c]) / 255.0)
+    }
+
+    fn select(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        let (from, to) = (Vec2::new(x0, y0), Vec2::new(x1, y1));
+        let mode = SelectionMode::Replace;
+        self.canvas.select_rect(&self.device, &self.queue, from, to, mode);
+    }
+
+    fn fill_all(&mut self, color: [f32; 4]) {
+        let size = (TILE_SIZE * 2) as f32;
+        let corners = [(0.0, 0.0), (size, 0.0), (size, size), (0.0, size)];
+        let corners = corners.map(|(x, y)| Vec2::new(x, y));
+        assert!(self.canvas.fill_outline(&self.device, &self.queue, &corners, color, false));
+    }
+}
+
+#[test]
+fn an_outline_is_filled_within_the_selection() {
+    for mut doc in Doc::all() {
+        doc.select(0.0, 0.0, 300.0, 512.0);
+        let outline = [(200.0, 200.0), (400.0, 200.0), (400.0, 300.0), (200.0, 300.0)];
+        let outline = outline.map(|(x, y)| Vec2::new(x, y));
+        let (device, queue) = (&doc.device, &doc.queue);
+        assert!(doc.canvas.fill_outline(device, queue, &outline, RED, false));
+        assert_near(doc.at(0, 250, 250), RED, "inside");
+        assert_near(doc.at(0, 350, 250), NOTHING, "not selected");
+        assert_near(doc.at(0, 250, 320), NOTHING, "outside");
+        assert!(doc.canvas.fill_outline(&doc.device, &doc.queue, &outline, RED, true));
+        assert_near(doc.at(0, 250, 250), NOTHING, "erased");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_near(doc.at(0, 250, 250), RED, "undone");
+    }
+}
+
+#[test]
+fn a_gradient_goes_from_one_color_to_the_other() {
+    for mut doc in Doc::all() {
+        let mut gradient = Gradient {
+            kind: GradientKind::Linear,
+            start: Vec2::new(100.0, 0.0),
+            end: Vec2::new(400.0, 0.0),
+            from: RED,
+            to: [1.0, 0.0, 0.0, 0.0],
+        };
+        assert!(doc.canvas.draw_gradient(&doc.device, &doc.queue, &gradient, false));
+        assert_near(doc.at(0, 50, 300), RED, "before the start");
+        assert_near(doc.at(0, 250, 300), shown(0.5), "in the middle");
+        assert_near(doc.at(0, 450, 300), NOTHING, "past the end");
+
+        gradient.kind = GradientKind::Radial;
+        (gradient.start, gradient.from, gradient.to) = (Vec2::splat(256.5), GREEN, BLUE);
+        gradient.end = Vec2::new(256.0, 356.0);
+        assert!(doc.canvas.draw_gradient(&doc.device, &doc.queue, &gradient, false));
+        assert_near(doc.at(0, 256, 256), GREEN, "center");
+        assert_near(doc.at(0, 500, 256), BLUE, "far from it");
+    }
+}
+
+#[test]
+fn a_mask_hides_without_changing_the_layer() {
+    for mut doc in Doc::all() {
+        doc.fill_all(RED);
+        let untouched = doc.canvas.layers[0].tiles.version();
+
+        // From a selection: what is outside is hidden
+        doc.select(0.0, 0.0, 256.0, 512.0);
+        assert!(doc.canvas.add_mask(&doc.device, &doc.queue));
+        assert!(!doc.canvas.add_mask(&doc.device, &doc.queue));
+        doc.canvas.deselect(&doc.device, &doc.queue);
+        assert_near(doc.seen(100, 256), RED, "shown");
+        assert_near(doc.seen(400, 256), NOTHING, "hidden");
+
+        // Painting shows, erasing hides; live as when it is done
+        for (erase, x, before, after) in [(false, 256.0, NOTHING, RED), (true, 100.0, RED, NOTHING)] {
+            let brush = BrushSettings {
+                color_rate: 0.3,
+                ..Default::default()
+            };
+            let at = (x as u32 + 5, 256);
+            assert_near(doc.seen(at.0, at.1), before, "before the stroke");
+            doc.canvas.begin_stroke(StrokeStyle::of(&brush, erase));
+            let dab = DabInstance::new([x, 256.0], 20.0, 1.0, BLUE, 0.0, 0.0, 1.0, 1.0, 0.0);
+            doc.submit(|doc, encoder| {
+                let (device, queue) = (&doc.device, &doc.queue);
+                doc.canvas.render_brush(device, queue, encoder, &[dab], &brush);
+            });
+            assert_near(doc.seen(at.0, at.1), after, "live");
+            doc.submit(|doc, encoder| doc.canvas.commit_stroke(&doc.device, encoder));
+            assert_near(doc.seen(at.0, at.1), after, "done");
+            assert_near(doc.at(0, at.0, at.1), after, "read back");
+        }
+        assert_eq!(doc.canvas.layers[0].tiles.version(), untouched);
+
+        // A gradient from shown to hidden
+        let gradient = Gradient {
+            kind: GradientKind::Linear,
+            start: Vec2::new(100.0, 0.0),
+            end: Vec2::new(400.0, 0.0),
+            from: RED,
+            to: BLUE,
+        };
+        assert!(doc.canvas.draw_gradient(&doc.device, &doc.queue, &gradient, false));
+        assert_near(doc.seen(250, 256), shown(0.5), "half");
+        assert!(doc.canvas.toggle_mask_enabled(0));
+        assert_near(doc.seen(400, 256), RED, "off");
+        assert!(doc.canvas.toggle_mask_enabled(0));
+
+        // Put away and brought back
+        doc.canvas.offload_layer(0, &doc.device, &doc.queue);
+        assert_near(doc.seen(250, 256), shown(0.5), "stored away");
+        assert_eq!(doc.canvas.layers[0].tiles.version(), untouched);
+
+        // Applied, removed and undone
+        assert!(doc.canvas.apply_mask(&doc.device, &doc.queue));
+        assert!(doc.canvas.layers[0].mask.is_none() && !doc.canvas.is_editing_mask());
+        assert_near(doc.seen(250, 256), shown(0.5), "applied");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert!(doc.canvas.remove_mask());
+        assert_near(doc.seen(450, 256), RED, "removed");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_near(doc.seen(450, 256), NOTHING, "back");
+
+        // Nothing on the layer itself was painted
+        doc.canvas.edit_part(LayerPart::Mask);
+        assert!(doc.canvas.clear_layer(0));
+        assert_near(doc.seen(100, 100), NOTHING, "all hidden");
+        for _ in 0..5 {
+            assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        }
+        assert!(doc.canvas.layers[0].mask.is_none());
+        assert_near(doc.seen(400, 256), RED, "without a mask");
+    }
+}
+
+#[test]
+fn merging_keeps_what_the_masks_show() {
+    let Some(mut doc) = Doc::new(PixelFormat::default()) else {
+        return;
+    };
+    doc.fill_all(RED);
+    doc.select(0.0, 0.0, 400.0, 512.0);
+    assert!(doc.canvas.add_mask(&doc.device, &doc.queue));
+    doc.canvas.deselect(&doc.device, &doc.queue);
+    doc.canvas.add_layer(&doc.device, "above");
+    doc.fill_all(GREEN);
+    doc.select(0.0, 0.0, 200.0, 512.0);
+    assert!(doc.canvas.add_mask(&doc.device, &doc.queue));
+    doc.canvas.deselect(&doc.device, &doc.queue);
+
+    let check = |doc: &mut Doc, when: &str| {
+        assert_near(doc.seen(100, 100), GREEN, when);
+        assert_near(doc.seen(300, 100), RED, when);
+        assert_near(doc.seen(450, 100), NOTHING, when);
+    };
+    check(&mut doc, "before");
+    assert!(doc.canvas.merge_down(&doc.device, &doc.queue, 1));
+    for _ in 0..2 {
+        assert_eq!(doc.canvas.layers.len(), 1);
+        assert!(doc.canvas.layers[0].mask.is_none());
+        check(&mut doc, "merged");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert!(doc.canvas.layers.iter().all(|layer| layer.mask.is_some()));
+        check(&mut doc, "undone");
+        assert!(doc.canvas.redo(&doc.device, &doc.queue));
+    }
+}
+
+#[test]
+fn the_canvas_changes_its_size_and_back() {
+    for mut doc in Doc::all() {
+        doc.halves();
+        doc.select(0.0, 0.0, 512.0, 100.0);
+        assert!(doc.canvas.add_mask(&doc.device, &doc.queue));
+        doc.canvas.edit_part(LayerPart::Pixels);
+        let before = doc.canvas.read_layer_pixels(0, &doc.device, &doc.queue);
+        let size = |doc: &Doc| (doc.canvas.width, doc.canvas.height);
+
+        // Larger, with the old picture in the middle
+        let offset = glam::IVec2::new(44, 30);
+        assert!(doc.canvas.resize_canvas(&doc.device, &doc.queue, 600, 572, offset));
+        assert_eq!(size(&doc), (600, 572));
+        assert_near(doc.at(0, 44 + 255, 30 + 50), RED, "moved");
+        assert_near(doc.at(0, 44 + 256, 30 + 50), BLUE, "moved");
+        assert_near(doc.at(0, 20, 50), NOTHING, "new");
+        assert_near(doc.at(0, 100, 30 + 150), NOTHING, "masked");
+        doc.canvas.layers[0].mask.as_mut().unwrap().enabled = false;
+        assert_near(doc.at(0, 100, 30 + 150), RED, "behind the mask");
+        doc.canvas.layers[0].mask.as_mut().unwrap().enabled = true;
+
+        // Cut to a part of it
+        doc.select(200.0, 40.0, 400.0, 120.0);
+        assert!(doc.canvas.crop_to_selection(&doc.device, &doc.queue));
+        assert_eq!(size(&doc), (200, 80));
+        assert_near(doc.at(0, 99, 40), RED, "cut");
+        assert_near(doc.at(0, 100, 40), BLUE, "cut");
+        assert!(!doc.canvas.selection.active);
+
+        // Scaled, down and up
+        for (width, height) in [(100, 40), (700, 280)] {
+            let (device, queue) = (&doc.device, &doc.queue);
+            assert!(doc.canvas.resize_image(device, queue, width, height, 144));
+            assert_eq!((size(&doc), doc.canvas.dpi), ((width, height), 144));
+            assert_near(doc.at(0, width / 4, height / 2), RED, "scaled");
+            assert_near(doc.at(0, width * 3 / 4, height / 2), BLUE, "scaled");
+        }
+
+        for _ in 0..4 {
+            assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        }
+        assert_eq!((size(&doc), doc.canvas.dpi), ((512, 512), 350));
+        assert!(before == doc.canvas.read_layer_pixels(0, &doc.device, &doc.queue));
+        assert!(doc.canvas.redo(&doc.device, &doc.queue));
+        assert_eq!(size(&doc), (600, 572));
+        assert_near(doc.at(0, 44 + 255, 30 + 50), RED, "redone");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert!(before == doc.canvas.read_layer_pixels(0, &doc.device, &doc.queue));
     }
 }

@@ -13,12 +13,15 @@
 pub mod canvas;
 pub mod composite_pipeline;
 pub mod dab_pipeline;
+pub mod fill;
 pub mod filter;
 pub mod flood_fill;
 pub mod guides;
 pub mod history;
 pub mod layer;
+mod mask;
 pub mod preview;
+mod resize;
 mod retouch;
 pub mod scratch;
 pub mod selection;
@@ -40,7 +43,8 @@ pub use guides::{
 };
 pub use history::HistoryManager;
 pub use laminis_color::{BlendMode, BlendSpace, PixelFormat, Precision};
-pub use layer::{Layer, LayerKind, LayerMetadata};
+pub use fill::{Gradient, GradientKind};
+pub use layer::{Layer, LayerKind, LayerMask, LayerMetadata, LayerPart};
 pub use preview::BrushPreviewer;
 pub use scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
 pub use selection::{SelectionMask, SelectionMode};

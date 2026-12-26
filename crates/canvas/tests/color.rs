@@ -4,6 +4,7 @@
 use glam::Vec2;
 use laminis_brush::DabInstance;
 use laminis_canvas::{
+    LayerPart,
     BlendMode, BlendSpace, Canvas, CanvasBackground, FillSettings, FilterKind, PixelFormat,
     Precision, StrokeStyle, TILE_SIZE, TileCoord, TileSlot, TransformParams,
 };
@@ -49,7 +50,7 @@ impl Gpu {
 
     fn put(&self, canvas: &mut Canvas, layer: usize, pixels: &[[f32; 4]]) {
         let bytes = canvas.pixel_format().encode(pixels);
-        canvas.write_tile_raw(&self.device, &self.queue, layer, TILE, &bytes);
+        canvas.write_tile_raw(&self.device, &self.queue, layer, LayerPart::Pixels, TILE, &bytes);
     }
 }
 

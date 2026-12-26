@@ -8,9 +8,7 @@ use glam::Vec2;
 use laminis_color::{BLEND_WGSL, BlendMode, BlendSpace, COLOR_WGSL, PixelFormat, Precision};
 
 use crate::guides::CanvasGuides;
-use crate::layer::{
-    Layer, effective_opacity, effective_visibility, find_clip_base_index,
-};
+use crate::layer::{LayerPart, Layer, effective_opacity, effective_visibility, find_clip_base_index};
 use crate::scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
 use crate::tile::{
     TILE_SIZE, TileCoord, TileSlot, TileTexture, blend_constant, texture_format,
@@ -81,7 +79,8 @@ struct TileBlendUniforms {
     solid_color: [f32; 4],
     scratch_opacity: f32,
     scratch_wet_edge: f32,
-    _pad: [f32; 2],
+    hidden: f32,
+    _pad: f32,
 }
 
 #[repr(C)]
@@ -312,6 +311,16 @@ impl CompositePipeline {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -1010,7 +1019,8 @@ impl CompositePipeline {
             solid_color: [0.0; 4],
             scratch_opacity: 1.0,
             scratch_wet_edge: 0.0,
-            _pad: [0.0; 2],
+            hidden: 0.0,
+            _pad: 0.0,
         };
         let mut staging = [0u8; UNIFORM_STRIDE];
         let bytes = bytemuck::bytes_of(&uniforms);
@@ -1065,6 +1075,10 @@ impl CompositePipeline {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(clip_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&self.empty_tile_view),
                 },
             ],
         });
@@ -1148,6 +1162,7 @@ impl CompositePipeline {
             target: StepTarget,
             src_view: &'a wgpu::TextureView,
             scratch_view: &'a wgpu::TextureView,
+            mask_view: &'a wgpu::TextureView,
             use_clip_mask: bool,
             uniforms: TileBlendUniforms,
         }
@@ -1166,7 +1181,8 @@ impl CompositePipeline {
                 let is_active = li == active_layer_idx;
                 let scratch_tile = if is_active { scratch.tiles.get(coord) } else { None };
 
-                let has_pixels = layer_slot.is_some() || scratch_tile.is_some();
+                let on_mask = scratch.part == LayerPart::Mask;
+                let has_pixels = layer_slot.is_some() || (scratch_tile.is_some() && !on_mask);
                 if is_clip_base_target[li] {
                     active_clip_base_has_pixels[li] = has_pixels;
                 }
@@ -1185,7 +1201,7 @@ impl CompositePipeline {
                 };
 
                 let scratch_mode = match scratch_tile {
-                    Some(_) => match (scratch.style.mode, layer.alpha_lock) {
+                    Some(_) => match (scratch.style.mode, layer.alpha_lock && !on_mask) {
                         (StrokeBlendMode::Normal, true) => 3u32,
                         (StrokeBlendMode::Normal, false) => 1u32,
                         (StrokeBlendMode::Erase, true) => 0u32,
@@ -1202,6 +1218,13 @@ impl CompositePipeline {
                 };
                 let scratch_view = scratch_tile.map_or(&self.empty_tile_view, |t| &t.view);
 
+                let (mask_view, mask_flags, hidden) = match layer.hiding().and_then(|m| m.get_slot(coord)) {
+                    Some(TileSlot::Gpu(t)) => (&t.view, 4u32, 0.0),
+                    Some(TileSlot::Solid(c)) => (&self.empty_tile_view, 0u32, c[3]),
+                    _ => (&self.empty_tile_view, 0u32, 0.0),
+                };
+                let flags = solid_flag | mask_flags | if on_mask && scratch_tile.is_some() { 8 } else { 0 };
+
                 // If clipped layers above depend on this base layer, capture its effective alpha into `clip_base_tile`
                 if is_clip_base_target[li] {
                     steps.push(Step {
@@ -1209,16 +1232,18 @@ impl CompositePipeline {
                         target: StepTarget::CaptureClipBase,
                         src_view,
                         scratch_view,
+                        mask_view,
                         use_clip_mask: false,
                         uniforms: TileBlendUniforms {
                             opacity: eff_op[li],
                             blend_mode: 0,
                             scratch_mode,
-                            flags: solid_flag,
+                            flags,
                             solid_color,
                             scratch_opacity: scratch.style.opacity,
                             scratch_wet_edge: scratch.style.wet_edge,
-                            _pad: [0.0; 2],
+                            hidden,
+                            _pad: 0.0,
                         },
                     });
                 }
@@ -1228,16 +1253,18 @@ impl CompositePipeline {
                     target: StepTarget::Main,
                     src_view,
                     scratch_view,
+                    mask_view,
                     use_clip_mask,
                     uniforms: TileBlendUniforms {
                         opacity: eff_op[li],
                         blend_mode: layer.blend_mode.index(),
                         scratch_mode,
-                        flags: (if use_clip_mask { 1 } else { 0 }) | solid_flag,
+                        flags: (if use_clip_mask { 1 } else { 0 }) | flags,
                         solid_color,
                         scratch_opacity: scratch.style.opacity,
                         scratch_wet_edge: scratch.style.wet_edge,
-                        _pad: [0.0; 2],
+                        hidden,
+                        _pad: 0.0,
                     },
                 });
                 main_counts[tile_idx] += 1;
@@ -1343,6 +1370,10 @@ impl CompositePipeline {
                         wgpu::BindGroupEntry {
                             binding: 5,
                             resource: wgpu::BindingResource::TextureView(clip_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(step.mask_view),
                         },
                     ],
                 });

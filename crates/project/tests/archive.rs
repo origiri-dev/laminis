@@ -3,7 +3,7 @@
 
 use std::io::{Cursor, Write};
 
-use laminis_canvas::{Canvas, CanvasBackground, TILE_SIZE, TileCoord};
+use laminis_canvas::{Canvas, CanvasBackground, LayerMask, LayerPart, TILE_SIZE, TileCoord};
 use laminis_color::{BlendMode, PixelFormat, Precision};
 use laminis_project::{Archive, FORMAT_VERSION};
 
@@ -38,7 +38,13 @@ fn every_pixel_format_is_saved_exactly() {
             })
             .collect();
         let at = TileCoord::new(1, 0);
-        canvas.write_tile_raw(&device, &queue, 1, at, &bytes);
+        canvas.write_tile_raw(&device, &queue, 1, LayerPart::Pixels, at, &bytes);
+        canvas.layers[1].mask = Some(LayerMask {
+            tiles: Default::default(),
+            enabled: false,
+        });
+        let mask_at = TileCoord::new(1, 0);
+        canvas.write_tile_raw(&device, &queue, 1, LayerPart::Mask, mask_at, &bytes);
 
         let mut file = Vec::new();
         let archive = Archive::from_canvas(&mut canvas, &device, &queue);
@@ -61,6 +67,12 @@ fn every_pixel_format_is_saved_exactly() {
             bytes,
             "{format:?}"
         );
+        let mask = other.layers[1].mask.as_ref().unwrap();
+        assert!(!mask.enabled);
+        assert_eq!(mask.tiles.coords().collect::<Vec<_>>(), [mask_at]);
+        let slot = mask.tiles.get_slot(mask_at).unwrap();
+        assert_eq!(other.read_slot_raw(&device, &queue, slot), bytes);
+        assert!(other.layers[0].mask.is_none());
     }
 }
 
@@ -70,11 +82,11 @@ fn another_format_version_is_refused() {
     let mut zip = zip::ZipWriter::new(Cursor::new(&mut file));
     zip.start_file("manifest.json", zip::write::SimpleFileOptions::default())
         .unwrap();
-    write!(zip, r#"{{ "format_version": {} }}"#, FORMAT_VERSION - 1).unwrap();
+    write!(zip, r#"{{ "format_version": {} }}"#, FORMAT_VERSION + 1).unwrap();
     zip.finish().unwrap();
     let error = Archive::load_from_reader(Cursor::new(file)).unwrap_err();
     assert!(
-        error.to_string().contains("unsupported .laminis format 2"),
+        error.to_string().contains("unsupported .laminis format 5"),
         "{error}"
     );
 }
