@@ -1,12 +1,20 @@
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
-/// A cubic Bézier curve segment defined on [0, 1] x [0, 1] with control points
-/// P0 = (0, 0), P1 = (x1, y1), P2 = (x2, y2), P3 = (1, 1).
+/// A cubic Bézier curve over [0, 1] with control points P0 = (0, start), P1, P2 and
+/// P3 = (1, end), all of them within [0, 1].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BezierCurve {
     pub p1: Vec2,
     pub p2: Vec2,
+    #[serde(default)]
+    pub start: f32,
+    #[serde(default = "one")]
+    pub end: f32,
+}
+
+const fn one() -> f32 {
+    1.0
 }
 
 impl Default for BezierCurve {
@@ -17,39 +25,48 @@ impl Default for BezierCurve {
 
 impl BezierCurve {
     pub const fn new(p1: Vec2, p2: Vec2) -> Self {
-        Self { p1, p2 }
+        Self {
+            p1,
+            p2,
+            start: 0.0,
+            end: 1.0,
+        }
+    }
+
+    /// The same curve squeezed into [`least`, 1].
+    pub fn lifted(self, least: f32) -> Self {
+        let lift = |y: f32| least + (1.0 - least) * y;
+        Self {
+            p1: Vec2::new(self.p1.x, lift(self.p1.y)),
+            p2: Vec2::new(self.p2.x, lift(self.p2.y)),
+            start: lift(self.start),
+            end: lift(self.end),
+        }
+    }
+
+    /// Slow at both ends: 3x² - 2x³.
+    pub const fn smoothstep() -> Self {
+        Self::new(Vec2::new(1.0 / 3.0, 0.0), Vec2::new(2.0 / 3.0, 1.0))
     }
 
     /// Linear identity curve: f(x) = x.
     pub const fn linear() -> Self {
-        Self {
-            p1: Vec2::new(1.0 / 3.0, 1.0 / 3.0),
-            p2: Vec2::new(2.0 / 3.0, 2.0 / 3.0),
-        }
+        Self::new(Vec2::new(1.0 / 3.0, 1.0 / 3.0), Vec2::new(2.0 / 3.0, 2.0 / 3.0))
     }
 
     /// Ease-in: Slow ramp-up, fast finish.
     pub const fn ease_in() -> Self {
-        Self {
-            p1: Vec2::new(0.42, 0.0),
-            p2: Vec2::new(1.0, 1.0),
-        }
+        Self::new(Vec2::new(0.42, 0.0), Vec2::new(1.0, 1.0))
     }
 
     /// Ease-out: Fast initial response, soft tapering.
     pub const fn ease_out() -> Self {
-        Self {
-            p1: Vec2::new(0.0, 0.0),
-            p2: Vec2::new(0.58, 1.0),
-        }
+        Self::new(Vec2::new(0.0, 0.0), Vec2::new(0.58, 1.0))
     }
 
     /// S-curve: Soft start, steep mid-range, soft saturation.
     pub const fn smooth_s() -> Self {
-        Self {
-            p1: Vec2::new(0.42, 0.0),
-            p2: Vec2::new(0.58, 1.0),
-        }
+        Self::new(Vec2::new(0.42, 0.0), Vec2::new(0.58, 1.0))
     }
 
     /// Inverted curve: f(x) = 1.0 - x.
@@ -57,6 +74,8 @@ impl BezierCurve {
         Self {
             p1: Vec2::new(1.0 / 3.0, 2.0 / 3.0),
             p2: Vec2::new(2.0 / 3.0, 1.0 / 3.0),
+            start: 1.0,
+            end: 0.0,
         }
     }
 
@@ -66,10 +85,10 @@ impl BezierCurve {
     pub fn evaluate(&self, x: f32) -> f32 {
         let x = x.clamp(0.0, 1.0);
         if x <= 1e-6 {
-            return 0.0;
+            return self.start;
         }
         if x >= 1.0 - 1e-6 {
-            return 1.0;
+            return self.end;
         }
 
         // x(t) = 3(1-t)^2 * t * x1 + 3(1-t) * t^2 * x2 + t^3
@@ -106,7 +125,10 @@ impl BezierCurve {
 
         // Evaluate y(t)
         let inv = 1.0 - t;
-        let y = 3.0 * inv * inv * t * cy1 + 3.0 * inv * t * t * cy2 + t * t * t;
+        let y = inv * inv * inv * self.start
+            + 3.0 * inv * inv * t * cy1
+            + 3.0 * inv * t * t * cy2
+            + t * t * t * self.end;
         y.clamp(0.0, 1.0)
     }
 }
@@ -137,5 +159,16 @@ mod tests {
         let b = BezierCurve::ease_out();
         // Ease out should be higher than linear in mid-range
         assert!(b.evaluate(0.5) > 0.5);
+    }
+
+    #[test]
+    fn a_curve_reaches_both_of_its_ends() {
+        let inverted = BezierCurve::inverted();
+        for x in [0.0, 0.25, 0.999, 1.0] {
+            assert!((inverted.evaluate(x) - (1.0 - x)).abs() < 1e-3);
+            let lifted = BezierCurve::smoothstep().lifted(0.4).evaluate(x);
+            let smooth = x * x * (3.0 - 2.0 * x);
+            assert!((lifted - (0.4 + 0.6 * smooth)).abs() < 1e-3);
+        }
     }
 }

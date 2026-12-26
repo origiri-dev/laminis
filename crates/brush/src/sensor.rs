@@ -52,6 +52,12 @@ impl Default for SensorSnapshot {
 }
 
 impl SensorSnapshot {
+    /// How upright a pen is that leans by `tilt` (radians to the right and towards the user):
+    /// 1 stands, 0 lies.
+    pub fn uprightness(tilt: Vec2) -> f32 {
+        1.0 - (tilt.length() / std::f32::consts::FRAC_PI_2).clamp(0.0, 1.0)
+    }
+
     /// Returns the normalized [0.0, 1.0] value of the requested sensor.
     pub fn get(&self, kind: SensorKind) -> f32 {
         match kind {
@@ -151,8 +157,7 @@ impl SensorTracker {
         self.last_time = Some(time);
 
         // Tilt decomposition: tilt.x and tilt.y in radians [-PI/2, PI/2]
-        let tilt_len = (tilt.x * tilt.x + tilt.y * tilt.y).sqrt();
-        let tilt_elevation = 1.0 - (tilt_len / std::f32::consts::FRAC_PI_2).clamp(0.0, 1.0);
+        let tilt_elevation = SensorSnapshot::uprightness(tilt);
         let tilt_azimuth = tilt.y.atan2(tilt.x);
         let tilt_direction = (tilt_azimuth + std::f32::consts::PI) / (2.0 * std::f32::consts::PI);
 

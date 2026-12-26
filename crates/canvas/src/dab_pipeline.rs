@@ -15,6 +15,9 @@ use crate::tile::{TILE_SIZE, TileCoord, TileTexture, blend_constant, texture_for
 /// Uniform block stride satisfying WebGPU/wgpu `min_uniform_buffer_offset_alignment` (256 bytes).
 const UNIFORM_STRIDE: usize = 256;
 
+/// How often a tip is there at half the size of the one before: down to 4 pixels.
+const TIP_MIPS: u32 = 7;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct TileDabUniforms {
@@ -124,6 +127,7 @@ impl DabPipeline {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
 
@@ -145,8 +149,8 @@ impl DabPipeline {
             ..Default::default()
         });
 
-        let (tip_array_tex, tip_array_view) = Self::create_r8_array(device, TIP_TEX_SIZE, 1, "Brush Tip Array");
-        let (grain_array_tex, grain_array_view) = Self::create_r8_array(device, GRAIN_TEX_SIZE, 1, "Paper Grain Array");
+        let (tip_array_tex, tip_array_view) = Self::create_r8_array(device, TIP_TEX_SIZE, 1, 1, "Brush Tip Array");
+        let (grain_array_tex, grain_array_view) = Self::create_r8_array(device, GRAIN_TEX_SIZE, 1, 1, "Paper Grain Array");
         let (sel_tex, sel_view) = Self::create_r8_2d(device, 1, 1, "Selection Mask 2D");
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -355,6 +359,7 @@ impl DabPipeline {
         device: &wgpu::Device,
         size: u32,
         layers: u32,
+        mips: u32,
         label: &'static str,
     ) -> (wgpu::Texture, wgpu::TextureView) {
         let count = layers.max(1);
@@ -365,7 +370,7 @@ impl DabPipeline {
                 height: size,
                 depth_or_array_layers: count,
             },
-            mip_level_count: 1,
+            mip_level_count: mips,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
@@ -384,6 +389,7 @@ impl DabPipeline {
         queue: &wgpu::Queue,
         tex: &wgpu::Texture,
         layer_idx: u32,
+        mip: u32,
         size: u32,
         data: &[u8],
     ) {
@@ -400,7 +406,7 @@ impl DabPipeline {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: tex,
-                mip_level: 0,
+                mip_level: mip,
                 origin: wgpu::Origin3d {
                     x: 0,
                     y: 0,
@@ -432,11 +438,15 @@ impl DabPipeline {
         grains: &[GrayscaleTexture],
     ) {
         let (tip_tex, tip_view) =
-            Self::create_r8_array(device, TIP_TEX_SIZE, tips.len() as u32, "Brush Tip Array");
+            Self::create_r8_array(device, TIP_TEX_SIZE, tips.len() as u32, TIP_MIPS, "Brush Tip Array");
         self.tip_indices.clear();
         for (i, t) in tips.iter().enumerate() {
-            let resized = t.resized(TIP_TEX_SIZE, TIP_TEX_SIZE);
-            Self::upload_r8_layer(queue, &tip_tex, i as u32, TIP_TEX_SIZE, &resized.alpha);
+            // Small tips are drawn from smaller pictures, so that their hairs do not flicker
+            let mut level = t.resized(TIP_TEX_SIZE, TIP_TEX_SIZE);
+            for mip in 0..TIP_MIPS {
+                Self::upload_r8_layer(queue, &tip_tex, i as u32, mip, level.width, &level.alpha);
+                level = level.halved();
+            }
             self.tip_indices.insert(t.id.clone(), i as u32);
         }
         self._tip_array_tex = tip_tex;
@@ -446,12 +456,13 @@ impl DabPipeline {
             device,
             GRAIN_TEX_SIZE,
             grains.len() as u32,
+            1,
             "Paper Grain Array",
         );
         self.grain_indices.clear();
         for (i, g) in grains.iter().enumerate() {
             let resized = g.resized(GRAIN_TEX_SIZE, GRAIN_TEX_SIZE);
-            Self::upload_r8_layer(queue, &grain_tex, i as u32, GRAIN_TEX_SIZE, &resized.alpha);
+            Self::upload_r8_layer(queue, &grain_tex, i as u32, 0, GRAIN_TEX_SIZE, &resized.alpha);
             self.grain_indices.insert(g.id.clone(), i as u32);
         }
         self._grain_array_tex = grain_tex;

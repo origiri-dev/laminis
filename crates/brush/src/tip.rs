@@ -3,8 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Canonical resolution for GPU brush tip texture array layers (`128 × 128` R8Unorm).
-pub const TIP_TEX_SIZE: u32 = 128;
+/// Canonical resolution for GPU brush tip texture array layers (`256 × 256` R8Unorm).
+pub const TIP_TEX_SIZE: u32 = 256;
 
 /// Canonical resolution for GPU paper grain texture array layers (`256 × 256` R8Unorm).
 pub const GRAIN_TEX_SIZE: u32 = 256;
@@ -121,6 +121,72 @@ impl GrayscaleTexture {
         }
     }
 
+    /// A tip from a picture (straight RGBA): its opaque parts, or its dark ones where all of it
+    /// is opaque. What is empty around it is cut off, and it is square and of the tips' size.
+    /// `None` if nothing is on the picture.
+    pub fn tip_from_rgba(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<Self> {
+        let (w, h) = (width as usize, height as usize);
+        let pixels = rgba.get(..w * h * 4)?.chunks_exact(4);
+        let opaque = pixels.clone().all(|p| p[3] == 255);
+        let ink: Vec<u8> = pixels
+            .map(|p| {
+                let [r, g, b] = [p[0], p[1], p[2]].map(u32::from);
+                let luma = (r * 54 + g * 183 + b * 19) >> 8;
+                if opaque { 255 - luma as u8 } else { p[3] }
+            })
+            .collect();
+        let inked = |x: usize, y: usize| ink[y * w + x] > 2;
+        let left = (0..w).find(|&x| (0..h).any(|y| inked(x, y)))?;
+        let right = (0..w).rfind(|&x| (0..h).any(|y| inked(x, y)))? + 1;
+        let top = (0..h).find(|&y| (0..w).any(|x| inked(x, y)))?;
+        let bottom = (0..h).rfind(|&y| (0..w).any(|x| inked(x, y)))? + 1;
+
+        let side = (right - left).max(bottom - top) as f32;
+        let corner_x = (left + right) as f32 / 2.0 - side / 2.0;
+        let corner_y = (top + bottom) as f32 / 2.0 - side / 2.0;
+        let scale = side / TIP_TEX_SIZE as f32;
+        // Each pixel is the average of a grid of points in what it stands for
+        let points = (scale.ceil() as u32).clamp(1, 16);
+        let mut alpha = Vec::with_capacity((TIP_TEX_SIZE * TIP_TEX_SIZE) as usize);
+        for y in 0..TIP_TEX_SIZE {
+            for x in 0..TIP_TEX_SIZE {
+                let mut sum = 0.0;
+                for n in 0..points * points {
+                    let at = |pixel: u32, n: u32| {
+                        (pixel as f32 + (n as f32 + 0.5) / points as f32) * scale
+                    };
+                    let px = corner_x + at(x, n % points);
+                    let py = corner_y + at(y, n / points);
+                    if px >= 0.0 && py >= 0.0 && (px as usize) < w && (py as usize) < h {
+                        sum += f32::from(ink[py as usize * w + px as usize]);
+                    }
+                }
+                alpha.push((sum / (points * points) as f32).round() as u8);
+            }
+        }
+        Some(Self::from_luma8(id, name, TIP_TEX_SIZE, TIP_TEX_SIZE, alpha))
+    }
+
+    /// This texture at half its size, each pixel the average of four.
+    pub fn halved(&self) -> Self {
+        let (w, h) = ((self.width / 2).max(1), (self.height / 2).max(1));
+        let at = |x: u32, y: u32| {
+            let (x, y) = (x.min(self.width - 1), y.min(self.height - 1));
+            u32::from(self.alpha[(y * self.width + x) as usize])
+        };
+        let alpha = (0..w * h).map(|n| {
+            let (x, y) = (n % w * 2, n / w * 2);
+            ((at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1) + 2) / 4) as u8
+        });
+        Self::from_luma8(self.id.clone(), self.name.clone(), w, h, alpha.collect())
+    }
+
     /// Resamples this texture to `target_w × target_h` using bilinear filtering.
     pub fn resized(&self, target_w: u32, target_h: u32) -> Self {
         if self.width == target_w && self.height == target_h {
@@ -217,7 +283,7 @@ fn tileable_fbm(u: f32, v: f32, base_period: u32, octaves: u32, seed: u32) -> f3
     if norm > 0.0 { sum / norm } else { 0.5 }
 }
 
-/// Generates all built-in grayscale brush tip images (`128 × 128`).
+/// Generates all built-in grayscale brush tip images (`256 × 256`).
 pub fn builtin_tip_textures() -> Vec<GrayscaleTexture> {
     vec![
         generate_bristle_tip(),
@@ -509,5 +575,29 @@ mod tests {
             let max_v = *g.alpha.iter().max().unwrap();
             assert!(max_v > min_v + 40, "grain {} should have visible contrast", g.id);
         }
+    }
+
+    #[test]
+    fn a_picture_becomes_a_tip() {
+        // A dark bar on white, and the same on nothing
+        for opaque in [true, false] {
+            let picture: Vec<u8> = (0..400u32 * 300)
+                .flat_map(|n| {
+                    let (x, y) = (n % 400, n / 400);
+                    let bar = (100..300).contains(&x) && (100..150).contains(&y);
+                    match (bar, opaque) {
+                        (true, _) => [0, 0, 0, 255],
+                        (false, true) => [255; 4],
+                        (false, false) => [0; 4],
+                    }
+                })
+                .collect();
+            let tip = GrayscaleTexture::tip_from_rgba("bar", "Bar", 400, 300, &picture).unwrap();
+            let at = |x: u32, y: u32| tip.alpha[(y * TIP_TEX_SIZE + x) as usize];
+            // As wide as the tip, a quarter as high, in the middle
+            assert_eq!([at(2, 128), at(253, 128), at(128, 100), at(128, 155)], [255; 4]);
+            assert_eq!([at(128, 90), at(128, 165)], [0; 2]);
+        }
+        assert!(GrayscaleTexture::tip_from_rgba("no", "No", 2, 2, &[255; 16]).is_none());
     }
 }

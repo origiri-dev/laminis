@@ -3,7 +3,7 @@
 use std::f32::consts::{PI, TAU};
 
 use glam::Vec2;
-use laminis_brush::{BrushSettings, DabInstance};
+use laminis_brush::{BrushSettings, DabInstance, SensorSnapshot};
 
 /// Configurable canvas pixel grid overlay & snapping settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -560,14 +560,14 @@ pub fn constrain_shape_end(kind: ShapeKind, start: Vec2, end: Vec2, shift_held: 
     }
 }
 
-fn make_dab(pos: Vec2, settings: &BrushSettings) -> DabInstance {
+fn make_dab(pos: Vec2, direction: f32, settings: &BrushSettings) -> DabInstance {
     let [r, g, b, a] = settings.color;
     DabInstance {
         position: [pos.x, pos.y],
         radius: settings.radius.max(0.5),
         hardness: settings.hardness,
         color: [r, g, b, a * settings.flow],
-        rotation: settings.tip_angle,
+        rotation: settings.tip_rotation(direction, &SensorSnapshot::default()),
         tip_mode: settings.tip_mode,
         aspect_ratio: settings.aspect_ratio,
         grain_scale: settings.grain_scale,
@@ -581,13 +581,13 @@ fn push_segment_dabs(a: Vec2, b: Vec2, step: f32, settings: &BrushSettings, out:
     let delta = b - a;
     let dist = delta.length();
     if dist < 1e-3 {
-        out.push(make_dab(a, settings));
+        out.push(make_dab(a, 0.0, settings));
         return;
     }
     let count = ((dist / step).ceil() as usize).max(1);
     for i in 0..=count {
         let t = i as f32 / count as f32;
-        out.push(make_dab(a + delta * t, settings));
+        out.push(make_dab(a + delta * t, delta.y.atan2(delta.x), settings));
     }
 }
 
@@ -631,7 +631,8 @@ pub fn generate_shape_outline_dabs(
             for i in 0..samples {
                 let theta = TAU * (i as f32) / (samples as f32);
                 let (s, c) = theta.sin_cos();
-                out.push(make_dab(Vec2::new(cx + rx * c, cy + ry * s), settings));
+                let direction = (ry * c).atan2(-rx * s);
+                out.push(make_dab(Vec2::new(cx + rx * c, cy + ry * s), direction, settings));
             }
         }
     }

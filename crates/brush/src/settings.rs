@@ -1,7 +1,7 @@
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use crate::dynamic::DynamicSetting;
-use crate::dynamics::BrushDynamics;
+use crate::dynamics::OldDynamics;
 use crate::sensor::SensorSnapshot;
 use crate::smoother::SmoothingMode;
 use crate::spacing::SpacingInfo;
@@ -17,6 +17,19 @@ pub enum BrushEffect {
     Smear,
     /// Softens what is there.
     Blur,
+}
+
+/// What turns the tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TipDirection {
+    /// The direction of the stroke.
+    #[default]
+    Stroke,
+    /// Nothing: lines are as wide as the tip is across them, as with a broad nib.
+    Fixed,
+    /// The direction the pen leans in. Upright, or without a tilt sensor, nothing.
+    Tilt,
 }
 
 /// Comprehensive settings defining a brush's behavior and stamp parameters.
@@ -41,8 +54,9 @@ pub struct BrushSettings {
     pub tip_mode: f32,
     /// Aspect ratio (1.0 = circular, >1.0 = flat chisel).
     pub aspect_ratio: f32,
-    /// How the tip is turned against the direction of the stroke, in radians. Its long side is
-    /// along the stroke at 0 and across it at a quarter turn, as a flat brush is held.
+    pub tip_direction: TipDirection,
+    /// How the tip is turned against `tip_direction`, in radians. Following the stroke, its long
+    /// side is along it at 0 and across it at a quarter turn, as a flat brush is held.
     pub tip_angle: f32,
     /// Procedural grain scale.
     pub grain_scale: f32,
@@ -58,20 +72,22 @@ pub struct BrushSettings {
     pub smudge_rate: f32,
     /// Ratio of loaded brush palette color vs canvas picked color in [0.0, 1.0].
     pub color_rate: f32,
-    /// Dynamic property curves (legacy pressure response fallback).
-    pub dynamics: BrushDynamics,
-    /// Advanced multi-sensor dynamic size setting.
+    /// How far dabs are strewn from the stroke, in diameters.
+    pub scatter: f32,
+    /// What changes the size along a stroke; `None` is always all of it.
     pub size_dynamic: Option<DynamicSetting>,
-    /// Advanced multi-sensor dynamic opacity setting.
-    pub opacity_dynamic: Option<DynamicSetting>,
-    /// Advanced multi-sensor dynamic flow setting.
+    /// What changes the flow along a stroke.
     pub flow_dynamic: Option<DynamicSetting>,
-    /// Advanced dynamic angle rotation setting (radians).
+    /// What turns the tip besides its direction: a quarter turn back at 0, on at 1.
     pub angle_dynamic: Option<DynamicSetting>,
-    /// Advanced dynamic scatter setting (maximum scatter distance in pixels).
+    /// What changes how far dabs are strewn.
     pub scatter_dynamic: Option<DynamicSetting>,
-    /// Advanced dynamic spacing setting (modulates spacing distance).
+    /// What changes the spacing.
     pub spacing_dynamic: Option<DynamicSetting>,
+    /// From older files, until [`Self::migrate`].
+    #[serde(rename = "dynamics", skip_serializing)]
+    #[doc(hidden)]
+    pub old_dynamics: Option<OldDynamics>,
     /// Stroke smoothing and stabilizer configuration.
     pub smoothing: SmoothingMode,
     /// Runtime-resolved GPU brush tip array layer index (`None` = procedural SDF).
@@ -94,6 +110,7 @@ impl Default for BrushSettings {
             spacing_ratio: 0.12,
             tip_mode: 0.0,
             aspect_ratio: 1.0,
+            tip_direction: TipDirection::Stroke,
             tip_angle: 0.0,
             grain_scale: 1.0,
             grain_depth: 0.5,
@@ -102,13 +119,13 @@ impl Default for BrushSettings {
             airbrush_rate: None,
             smudge_rate: 0.0,
             color_rate: 1.0,
-            dynamics: BrushDynamics::default(),
-            size_dynamic: None,
-            opacity_dynamic: None,
+            scatter: 0.0,
+            size_dynamic: Some(DynamicSetting::pressure(0.1)),
             flow_dynamic: None,
             angle_dynamic: None,
             scatter_dynamic: None,
             spacing_dynamic: None,
+            old_dynamics: None,
             smoothing: SmoothingMode::Weighted { factor: 0.35 },
             tip_tex_index: None,
             grain_tex_index: None,
@@ -117,6 +134,28 @@ impl Default for BrushSettings {
 }
 
 impl BrushSettings {
+    /// Brings what an older file said to where it belongs now. It paints the same.
+    pub(crate) fn migrate(&mut self) {
+        let dynamics = [
+            &mut self.size_dynamic,
+            &mut self.flow_dynamic,
+            &mut self.angle_dynamic,
+            &mut self.scatter_dynamic,
+            &mut self.spacing_dynamic,
+        ];
+        for dynamic in dynamics {
+            *dynamic = dynamic.take().map(DynamicSetting::migrated);
+        }
+        if let Some(old) = self.old_dynamics.take() {
+            self.size_dynamic = self.size_dynamic.take().or_else(|| old.size());
+            self.flow_dynamic = self.flow_dynamic.take().or_else(|| old.flow());
+            // It was strewn as far as this alone said
+            if self.scatter_dynamic.take().is_some() {
+                self.scatter = 1.0;
+            }
+        }
+    }
+
     /// Whether the brush puts its own color down, rather than only what is there.
     pub fn uses_own_color(&self) -> bool {
         self.effect == BrushEffect::Paint && self.color_rate > 0.0
@@ -153,21 +192,8 @@ impl BrushSettings {
 
     /// Evaluates effective radius given sensor state.
     pub fn evaluate_radius(&self, sensors: &SensorSnapshot) -> f32 {
-        if let Some(ref dyn_size) = self.size_dynamic {
-            dyn_size.evaluate(self.radius, sensors).max(0.5)
-        } else {
-            self.dynamics.compute_radius(self.radius, sensors.pressure).max(0.5)
-        }
-    }
-
-    /// Evaluates the opacity of a dab given sensor state (`opacity` is the whole stroke's).
-    pub fn evaluate_opacity(&self, sensors: &SensorSnapshot) -> f32 {
-        let base_opacity = self.color[3];
-        if let Some(ref dyn_op) = self.opacity_dynamic {
-            dyn_op.evaluate(base_opacity, sensors).clamp(0.0, 1.0)
-        } else {
-            self.dynamics.compute_opacity(base_opacity, sensors.pressure).clamp(0.0, 1.0)
-        }
+        let size = self.size_dynamic.as_ref();
+        size.map_or(self.radius, |size| size.evaluate(self.radius, sensors)).max(0.5)
     }
 
     /// Evaluates effective flow factor in [0.0, 1.0] given sensor state.
@@ -179,21 +205,36 @@ impl BrushSettings {
         }
     }
 
-    /// Evaluates effective rotation angle including base angle and dynamic angle modulation.
-    pub fn evaluate_angle(&self, base_angle: f32, sensors: &SensorSnapshot) -> f32 {
-        let base_angle = base_angle + self.tip_angle;
-        if let Some(ref dyn_ang) = self.angle_dynamic {
-            let offset = (dyn_ang.evaluate_ratio(sensors) - 0.5) * std::f32::consts::PI;
-            base_angle + offset
-        } else {
-            base_angle
-        }
+    /// The angle of the tip for a stroke that goes in `direction`, before `angle_dynamic`.
+    pub fn tip_rotation(&self, direction: f32, sensors: &SensorSnapshot) -> f32 {
+        let turned = match self.tip_direction {
+            TipDirection::Stroke => direction,
+            TipDirection::Fixed => 0.0,
+            TipDirection::Tilt if sensors.tilt_elevation > 0.98 => 0.0,
+            TipDirection::Tilt => (sensors.tilt_direction * 2.0 - 1.0) * std::f32::consts::PI,
+        };
+        turned + self.tip_angle
+    }
+
+    /// Whether the tip turns with the stroke so that it shows: a round one does not.
+    pub fn turns_with_stroke(&self) -> bool {
+        self.tip_direction == TipDirection::Stroke
+            && self.angle_dynamic.is_none()
+            && (self.aspect_ratio > 1.01 || self.tip_tex_index.is_some())
+    }
+
+    /// What `angle_dynamic` turns the tip by, on top of [`Self::tip_rotation`].
+    pub fn evaluate_turn(&self, sensors: &SensorSnapshot) -> f32 {
+        self.angle_dynamic.as_ref().map_or(0.0, |dynamic| {
+            (dynamic.evaluate_ratio(sensors) - 0.5) * std::f32::consts::PI
+        })
     }
 
     /// Evaluates scatter displacement vector given sensor state and drawing direction.
     pub fn evaluate_scatter(&self, sensors: &SensorSnapshot) -> Vec2 {
-        if let Some(ref dyn_sc) = self.scatter_dynamic {
-            let max_scatter = dyn_sc.evaluate(self.radius * 2.0, sensors);
+        let far = self.scatter * self.radius * 2.0;
+        let max_scatter = self.scatter_dynamic.as_ref().map_or(far, |d| d.evaluate(far, sensors));
+        if max_scatter > 0.0 {
             // Pseudo-random angle and distance
             let rand_angle = sensors.random * std::f32::consts::TAU;
             let rand_dist = (sensors.random * 1.6180339887).fract() * max_scatter;

@@ -30,6 +30,17 @@ impl BrushPreviewer {
         Self { canvas }
     }
 
+    /// Takes the textures brushes refer to anew.
+    pub fn load_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tips: &[GrayscaleTexture],
+        grains: &[GrayscaleTexture],
+    ) {
+        self.canvas.load_brush_textures(device, queue, tips, grains);
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (self.canvas.width, self.canvas.height)
     }

@@ -1,76 +1,71 @@
 use serde::{Deserialize, Serialize};
+
 use crate::curve::BezierCurve;
 use crate::sensor::{SensorKind, SensorSnapshot};
 
-/// A single sensor channel that modulates a property through a Bézier curve.
+/// One thing about the pen that changes a property, and how much of the property is left at
+/// each of its values.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DynamicChannel {
     pub sensor: SensorKind,
     pub curve: BezierCurve,
-    pub weight: f32,
 }
 
 impl DynamicChannel {
     pub const fn new(sensor: SensorKind, curve: BezierCurve) -> Self {
-        Self {
-            sensor,
-            curve,
-            weight: 1.0,
-        }
+        Self { sensor, curve }
     }
 
     pub fn evaluate(&self, sensors: &SensorSnapshot) -> f32 {
-        let raw = sensors.get(self.sensor);
-        self.curve.evaluate(raw) * self.weight
+        self.curve.evaluate(sensors.get(self.sensor))
     }
 }
 
-/// A dynamic setting that modulates a scalar property (size, opacity, flow)
-/// between a minimum ratio and its base value.
+/// What changes a property of the dabs (size, flow, ...) along a stroke. Each channel takes its
+/// part away from what the others left: where one of them is nothing, so is the property.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DynamicSetting {
     pub channels: Vec<DynamicChannel>,
-    pub min_ratio: f32,
-}
-
-impl Default for DynamicSetting {
-    fn default() -> Self {
-        Self::single(SensorKind::Pressure, BezierCurve::linear(), 0.0)
-    }
+    /// In older files, the least that was left; now part of the curves ([`Self::migrated`]).
+    #[serde(default, skip_serializing)]
+    min_ratio: f32,
 }
 
 impl DynamicSetting {
-    pub fn single(sensor: SensorKind, curve: BezierCurve, min_ratio: f32) -> Self {
-        Self {
-            channels: vec![DynamicChannel::new(sensor, curve)],
-            min_ratio: min_ratio.clamp(0.0, 1.0),
-        }
+    /// `least` is what is left of the property where the curve is 0.
+    pub fn single(sensor: SensorKind, curve: BezierCurve, least: f32) -> Self {
+        Self::from_channels(vec![DynamicChannel::new(sensor, curve.lifted(least))])
     }
 
-    pub fn from_channels(channels: Vec<DynamicChannel>, min_ratio: f32) -> Self {
+    pub fn from_channels(channels: Vec<DynamicChannel>) -> Self {
         Self {
             channels,
-            min_ratio: min_ratio.clamp(0.0, 1.0),
+            min_ratio: 0.0,
         }
     }
 
-    /// Evaluates dynamic modulation factor in [min_ratio, 1.0].
+    /// More with more pressure, from `least` on.
+    pub fn pressure(least: f32) -> Self {
+        Self::single(SensorKind::Pressure, BezierCurve::smoothstep(), least)
+    }
+
+    /// Anything, evenly, for every dab.
+    pub fn random() -> Self {
+        Self::single(SensorKind::Random, BezierCurve::linear(), 0.0)
+    }
+
+    /// The same as an older file meant it.
+    pub(crate) fn migrated(mut self) -> Self {
+        for channel in &mut self.channels {
+            channel.curve = channel.curve.lifted(self.min_ratio);
+        }
+        self.min_ratio = 0.0;
+        self
+    }
+
+    /// How much of the property is left, in [0.0, 1.0].
     pub fn evaluate_ratio(&self, sensors: &SensorSnapshot) -> f32 {
-        if self.channels.is_empty() {
-            return 1.0;
-        }
-        let mut total_weight = 0.0;
-        let mut sum = 0.0;
-        for ch in &self.channels {
-            sum += ch.evaluate(sensors);
-            total_weight += ch.weight;
-        }
-        let normalized = if total_weight > 1e-5 {
-            (sum / total_weight).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        self.min_ratio + (1.0 - self.min_ratio) * normalized
+        self.channels.iter().map(|channel| channel.evaluate(sensors)).product()
     }
 
     /// Evaluates scaled value for `base_value`.
@@ -84,17 +79,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dynamic_pressure_size() {
-        let dyn_size = DynamicSetting::single(SensorKind::Pressure, BezierCurve::linear(), 0.2);
+    fn channels_take_their_parts_one_after_the_other() {
+        let mut setting = DynamicSetting::single(SensorKind::Pressure, BezierCurve::linear(), 0.2);
         let mut sensors = SensorSnapshot::default();
-        
-        sensors.pressure = 0.0;
-        assert!((dyn_size.evaluate(100.0, &sensors) - 20.0).abs() < 1e-3);
-
-        sensors.pressure = 1.0;
-        assert!((dyn_size.evaluate(100.0, &sensors) - 100.0).abs() < 1e-3);
-
-        sensors.pressure = 0.5;
-        assert!((dyn_size.evaluate(100.0, &sensors) - 60.0).abs() < 1e-3);
+        for (pressure, left) in [(0.0, 20.0), (0.5, 60.0), (1.0, 100.0)] {
+            sensors.pressure = pressure;
+            assert!((setting.evaluate(100.0, &sensors) - left).abs() < 1e-2);
+        }
+        setting.channels.push(DynamicChannel::new(SensorKind::Speed, BezierCurve::inverted()));
+        sensors.speed = 0.5;
+        assert!((setting.evaluate(100.0, &sensors) - 50.0).abs() < 1e-2);
+        sensors.speed = 1.0;
+        assert_eq!(setting.evaluate(100.0, &sensors), 0.0);
     }
 }
