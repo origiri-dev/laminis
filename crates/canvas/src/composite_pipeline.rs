@@ -79,6 +79,15 @@ struct TileBlendUniforms {
     scratch_mode: u32,
     flags: u32,
     solid_color: [f32; 4],
+    scratch_opacity: f32,
+    _pad: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CommitUniforms {
+    opacity: f32,
+    _pad: [f32; 3],
 }
 
 #[repr(C)]
@@ -368,6 +377,16 @@ impl CompositePipeline {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<CommitUniforms>() as u64),
+                    },
                     count: None,
                 },
             ],
@@ -851,7 +870,8 @@ impl CompositePipeline {
     }
 
     /// Bakes one scratch tile into a writable layer tile using `Normal`, `Erase` (Destination-Out),
-    /// or `Alpha Lock` (Source-Atop).
+    /// or `Alpha Lock` (Source-Atop), at the stroke's `opacity`.
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_scratch_tile(
         &self,
         device: &wgpu::Device,
@@ -860,11 +880,30 @@ impl CompositePipeline {
         layer_tile: &TileTexture,
         mode: StrokeBlendMode,
         alpha_lock: bool,
+        opacity: f32,
     ) {
         if alpha_lock && mode == StrokeBlendMode::Erase {
             // Erasing on an alpha-locked layer cannot alter alpha (no-op).
             return;
         }
+
+        let uniforms = CommitUniforms {
+            opacity,
+            _pad: [0.0; 3],
+        };
+        // Its own buffer: strokes of different opacity may share the encoder.
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Tile Commit Uniforms"),
+            size: size_of::<CommitUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        uniform_buf
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("mapped_at_creation uniform buffer should be writable")
+            .copy_from_slice(bytemuck::bytes_of(&uniforms));
+        uniform_buf.unmap();
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Tile Commit BG"),
@@ -877,6 +916,10 @@ impl CompositePipeline {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.sampler_nearest),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform_buf.as_entire_binding(),
                 },
             ],
         });
@@ -928,6 +971,8 @@ impl CompositePipeline {
             scratch_mode: 0,
             flags: if clip_to_dst { 1 } else { 0 },
             solid_color: [0.0; 4],
+            scratch_opacity: 1.0,
+            _pad: [0.0; 3],
         };
         let mut staging = [0u8; UNIFORM_STRIDE];
         let bytes = bytemuck::bytes_of(&uniforms);
@@ -1132,6 +1177,8 @@ impl CompositePipeline {
                             scratch_mode,
                             flags: solid_flag,
                             solid_color,
+                            scratch_opacity: scratch.opacity,
+                            _pad: [0.0; 3],
                         },
                     });
                 }
@@ -1148,6 +1195,8 @@ impl CompositePipeline {
                         scratch_mode,
                         flags: (if use_clip_mask { 1 } else { 0 }) | solid_flag,
                         solid_color,
+                        scratch_opacity: scratch.opacity,
+                        _pad: [0.0; 3],
                     },
                 });
                 main_counts[tile_idx] += 1;

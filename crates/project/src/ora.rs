@@ -245,6 +245,8 @@ pub fn load_ora_into_canvas(
         }
     }
     canvas.active_layer_idx = 0;
+    // Making room for the layers is not something to undo.
+    canvas.history.clear(&mut canvas.tile_pool);
 }
 
 impl OraDocument {

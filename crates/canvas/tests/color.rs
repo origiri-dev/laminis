@@ -164,7 +164,7 @@ fn painted_colors_are_the_colors_picked() {
             )
         };
         let paint = |canvas: &mut Canvas, alpha: f32| {
-            canvas.begin_stroke(StrokeBlendMode::Normal);
+            canvas.begin_stroke(StrokeBlendMode::Normal, 1.0);
             gpu.submit(|encoder| {
                 canvas.render_dabs(&gpu.device, &gpu.queue, encoder, &[dab(alpha)]);
                 canvas.commit_stroke(&gpu.device, encoder);

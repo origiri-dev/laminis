@@ -561,11 +561,12 @@ pub fn constrain_shape_end(kind: ShapeKind, start: Vec2, end: Vec2, shift_held: 
 }
 
 fn make_dab(pos: Vec2, settings: &BrushSettings) -> DabInstance {
+    let [r, g, b, a] = settings.color;
     DabInstance {
         position: [pos.x, pos.y],
         radius: settings.radius.max(0.5),
         hardness: settings.hardness,
-        color: settings.color,
+        color: [r, g, b, a * settings.flow],
         rotation: 0.0,
         tip_mode: settings.tip_mode,
         aspect_ratio: settings.aspect_ratio,

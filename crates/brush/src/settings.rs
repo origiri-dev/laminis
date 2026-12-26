@@ -14,6 +14,11 @@ pub struct BrushSettings {
     pub radius: f32,
     /// Base RGBA color (straight, 0.0 to 1.0).
     pub color: [f32; 4],
+    /// How much of a whole stroke reaches the layer, in [0.0, 1.0]: dabs over each other never
+    /// exceed it.
+    pub opacity: f32,
+    /// How much each dab puts down, in [0.0, 1.0]: dabs over each other add up.
+    pub flow: f32,
     /// Edge hardness from 0.0 (fully soft/feathered) to 1.0 (hard-edged).
     pub hardness: f32,
     /// Spacing between dabs as a fraction of diameter (e.g. 0.15 = 15% of diameter).
@@ -65,6 +70,8 @@ impl Default for BrushSettings {
         Self {
             radius: 16.0,
             color: [0.12, 0.12, 0.15, 1.0], // default dark charcoal
+            opacity: 1.0,
+            flow: 1.0,
             hardness: 0.8,
             spacing_ratio: 0.12,
             tip_mode: 0.0,
@@ -129,7 +136,7 @@ impl BrushSettings {
         }
     }
 
-    /// Evaluates effective opacity given sensor state.
+    /// Evaluates the opacity of a dab given sensor state (`opacity` is the whole stroke's).
     pub fn evaluate_opacity(&self, sensors: &SensorSnapshot) -> f32 {
         let base_opacity = self.color[3];
         if let Some(ref dyn_op) = self.opacity_dynamic {
@@ -142,9 +149,9 @@ impl BrushSettings {
     /// Evaluates effective flow factor in [0.0, 1.0] given sensor state.
     pub fn evaluate_flow(&self, sensors: &SensorSnapshot) -> f32 {
         if let Some(ref dyn_flow) = self.flow_dynamic {
-            dyn_flow.evaluate_ratio(sensors).clamp(0.0, 1.0)
+            dyn_flow.evaluate(self.flow, sensors).clamp(0.0, 1.0)
         } else {
-            1.0
+            self.flow.clamp(0.0, 1.0)
         }
     }
 

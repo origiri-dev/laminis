@@ -1,52 +1,66 @@
-use laminis_brush::DabInstance;
-use laminis_color::{BlendSpace, PixelFormat, Precision, over};
+use std::collections::HashMap;
 
-/// Canvas color pickup and wet paint smearing engine inspired by Krita's Color Smudge paintop.
+use laminis_brush::DabInstance;
+use laminis_color::{BlendSpace, over};
+
+use crate::selection::SelectionMask;
+use crate::tile::{TILE_SIZE, TileCoord, tiles_for_rect};
+
+/// Canvas color pickup and wet paint smearing, inspired by Krita's Color Smudge paintop.
 ///
-/// Features:
-/// - Real-time canvas color pickup with area-weighted radius sampling.
-/// - Dynamic paint blending: `C_dab = C_palette * color_rate + C_canvas * (1 - color_rate)`.
-/// - Forward paint smearing: active stroke smears picked-up paint across successive dabs.
-/// - CPU shadow tracking for sub-millisecond color pickup without GPU pipeline stalls.
+/// It works on the pixels of the layer being painted: the canvas loads each tile a stroke
+/// reaches ([`Self::load_tile`]) before its first dab there, and every dab is stamped into the
+/// loaded tiles, so the next dab drags its paint forward without waiting for the GPU. The tiles
+/// last for one stroke; the next one starts from the layer again, whatever changed it.
+///
+/// Stamps are round with the dab's hardness: tip and grain textures do not show in what is
+/// picked up, which is an average over the dab anyway.
 #[derive(Clone, Debug)]
 pub struct ColorSmudgeEngine {
-    pub width: u32,
-    pub height: u32,
-    /// 8 bits per channel are enough here, in the document's blend space.
-    format: PixelFormat,
-    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    blend_space: BlendSpace,
+    /// Working values (premultiplied, in the blend space).
+    tiles: HashMap<TileCoord, Vec<[f32; 4]>>,
 }
 
 impl ColorSmudgeEngine {
-    /// Creates a new smudge engine initialized with a clean white canvas.
     pub fn new(width: u32, height: u32, blend_space: BlendSpace) -> Self {
-        let mut engine = Self {
+        Self {
             width,
             height,
-            format: PixelFormat::new(blend_space, Precision::U8),
-            pixels: vec![0; (width as usize) * (height as usize) * 4],
-        };
-        engine.reset_with_color([255; 4]);
-        engine
-    }
-
-    /// Resets the shadow buffer to a uniform straight sRGB color.
-    pub fn reset_with_color(&mut self, color: [u8; 4]) {
-        let stored = self.format.encode(&[self.format.blend_space.enter_u8(color)]);
-        for pixel in self.pixels.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&stored);
+            blend_space,
+            tiles: HashMap::new(),
         }
     }
 
-    fn pixel(&self, index: usize) -> [f32; 4] {
-        self.format.decode(&self.pixels[index..index + 4])[0]
+    /// Forgets the paint: the stroke is over.
+    pub fn clear(&mut self) {
+        self.tiles = HashMap::new();
     }
 
-    /// Samples color from the shadow buffer at `(cx, cy)` across `radius`.
+    pub fn has_tile(&self, coord: TileCoord) -> bool {
+        self.tiles.contains_key(&coord)
+    }
+
+    /// Takes the working values of a whole tile of the layer.
+    pub fn load_tile(&mut self, coord: TileCoord, pixels: Vec<[f32; 4]>) {
+        self.tiles.insert(coord, pixels);
+    }
+
+    /// The paint at a pixel; transparent where nothing is loaded.
+    fn pixel(&self, x: u32, y: u32) -> [f32; 4] {
+        let coord = TileCoord::new(x / TILE_SIZE, y / TILE_SIZE);
+        self.tiles.get(&coord).map_or([0.0; 4], |pixels| {
+            pixels[(y % TILE_SIZE * TILE_SIZE + x % TILE_SIZE) as usize]
+        })
+    }
+
+    /// Samples the paint at `(cx, cy)` across `radius`.
     /// Returns a working value (premultiplied, in the blend space).
     pub fn sample_color(&self, cx: f32, cy: f32, radius: f32) -> [f32; 4] {
         if self.width == 0 || self.height == 0 {
-            return [0.0, 0.0, 0.0, 0.0];
+            return [0.0; 4];
         }
 
         let r = radius.max(1.0);
@@ -61,10 +75,9 @@ impl ColorSmudgeEngine {
         let mut sum = [0.0f32; 4];
         let mut total = 0.0;
         for (dx, dy, weight) in offsets {
-            let px = (cx + dx).round().clamp(0.0, (self.width - 1) as f32) as u32;
-            let py = (cy + dy).round().clamp(0.0, (self.height - 1) as f32) as u32;
-            let pixel = self.pixel(((py * self.width + px) as usize) * 4);
-            for (sum, value) in sum.iter_mut().zip(pixel) {
+            let px = (cx + dx).floor().clamp(0.0, (self.width - 1) as f32) as u32;
+            let py = (cy + dy).floor().clamp(0.0, (self.height - 1) as f32) as u32;
+            for (sum, value) in sum.iter_mut().zip(self.pixel(px, py)) {
                 *sum += value * weight;
             }
             total += weight;
@@ -72,85 +85,91 @@ impl ColorSmudgeEngine {
         sum.map(|c| c / total)
     }
 
-    /// Blends the dab's color against the canvas color under the dab,
-    /// and immediately stamps the resulting wet paint back into the shadow buffer.
-    pub fn blend_dab(&mut self, dab: &mut DabInstance, smudge_rate: f32, color_rate: f32) {
+    /// Mixes the dab's color with the paint under it, and stamps the result so that the next
+    /// dabs drag it forward.
+    ///
+    /// `color_rate` is how much of the brush's own color a dab on opaque paint has. Thinner
+    /// paint has less to pick up: over nothing, the brush keeps its color. `smudge_rate` is how
+    /// much a dab takes over the transparency under it.
+    pub fn blend_dab(
+        &mut self,
+        dab: &mut DabInstance,
+        smudge_rate: f32,
+        color_rate: f32,
+        alpha_lock: bool,
+        selection: &SelectionMask,
+    ) {
         let smudge = smudge_rate.clamp(0.0, 1.0);
-        let color_r = color_rate.clamp(0.0, 1.0);
+        let [x, y] = dab.position;
+        let paint = self.sample_color(x, y, dab.radius * 0.4);
+        let coverage = paint[3].clamp(0.0, 1.0);
 
-        if smudge > 0.0 || color_r < 1.0 {
-            let canvas_col = self.sample_color(
-                dab.position[0],
-                dab.position[1],
-                dab.radius * 0.4,
-            );
+        let [r, g, b, a] = dab.color;
+        let picked = (1.0 - color_rate.clamp(0.0, 1.0)) * coverage;
+        let [r, g, b] = if picked > 0.0 {
+            // Straight colors in the blend space
+            let brush = self.blend_space.from_srgb([r, g, b]);
+            let mixed = std::array::from_fn(|c| {
+                brush[c] * (1.0 - picked) + paint[c] / paint[3] * picked
+            });
+            self.blend_space.to_srgb(mixed).map(|c| c.clamp(0.0, 1.0))
+        } else {
+            [r, g, b]
+        };
+        let a = a * (1.0 - smudge * (1.0 - coverage));
+        dab.color = [r, g, b, a.clamp(0.0, 1.0)];
 
-            if canvas_col[3] > 0.01 {
-                // Krita's color rate, on straight colors in the blend space:
-                // C_out = C_brush * color_rate + C_canvas * (1 - color_rate)
-                let space = self.format.blend_space;
-                let [r, g, b, a] = dab.color;
-                let brush = space.from_srgb([r, g, b]);
-                let mixed = std::array::from_fn(|c| {
-                    brush[c] * color_r + canvas_col[c] / canvas_col[3] * (1.0 - color_r)
-                });
-                let [r, g, b] = space.to_srgb(mixed).map(|c| c.clamp(0.0, 1.0));
-
-                // Smudge rate modulates deposition opacity
-                let a = a * (1.0 - smudge * (1.0 - canvas_col[3]).max(0.0));
-                dab.color = [r, g, b, a.clamp(0.0, 1.0)];
-            }
-        }
-
-        // Stamp wet paint into shadow buffer so subsequent dabs drag it forward
-        self.stamp_shadow(dab);
+        self.stamp(dab, alpha_lock, selection);
     }
 
-    /// Splats dab footprint into the shadow buffer using alpha blending.
-    pub fn stamp_shadow(&mut self, dab: &DabInstance) {
-        if self.width == 0 || self.height == 0 || dab.radius <= 0.0 || dab.color[3] <= 0.001 {
+    /// Lays the dab over the loaded paint, as far as the layer takes it.
+    fn stamp(&mut self, dab: &DabInstance, alpha_lock: bool, selection: &SelectionMask) {
+        let [r, g, b, dab_alpha] = dab.color;
+        if dab.radius <= 0.0 || dab_alpha <= 0.001 {
             return;
         }
-
-        let cx = dab.position[0];
-        let cy = dab.position[1];
+        let paint = self.blend_space.enter([r, g, b, 1.0]);
+        let [cx, cy] = dab.position;
         let rad = dab.radius;
+        let edge = dab.hardness.clamp(0.0, 1.0) * 0.999;
 
-        let min_x = (cx - rad).floor().max(0.0) as u32;
-        let max_x = (cx + rad).ceil().min((self.width - 1) as f32) as u32;
-        let min_y = (cy - rad).floor().max(0.0) as u32;
-        let max_y = (cy + rad).ceil().min((self.height - 1) as f32) as u32;
-
-        let [r, g, b, dab_alpha] = dab.color;
-        let dab_alpha = dab_alpha.clamp(0.0, 1.0);
-        let paint = self.format.blend_space.enter([r, g, b, 1.0]);
-
-        let inv_rad = 1.0 / rad;
-        let hardness = dab.hardness.clamp(0.0, 1.0);
-
-        for py in min_y..=max_y {
-            let dy = (py as f32 - cy) * inv_rad;
-            let row_offset = (py * self.width) as usize;
-
-            for px in min_x..=max_x {
-                let dx = (px as f32 - cx) * inv_rad;
-                let dist_sq = dx * dx + dy * dy;
-
-                if dist_sq <= 1.0 {
-                    let dist = dist_sq.sqrt();
-                    let edge = hardness * 0.999;
-                    let falloff = if dist <= edge {
-                        1.0
-                    } else {
-                        1.0 - ((dist - edge) / (1.0 - edge)).clamp(0.0, 1.0)
-                    };
-
-                    let src_a = (dab_alpha * falloff).clamp(0.0, 1.0);
-                    if src_a > 0.005 {
-                        let idx = (row_offset + px as usize) * 4;
-                        let mixed = over(paint.map(|c| c * src_a), self.pixel(idx));
-                        let stored = self.format.encode(&[mixed]);
-                        self.pixels[idx..idx + 4].copy_from_slice(&stored);
+        let coords = tiles_for_rect(
+            cx - rad,
+            cy - rad,
+            cx + rad,
+            cy + rad,
+            self.width,
+            self.height,
+        );
+        for coord in coords {
+            let Some(pixels) = self.tiles.get_mut(&coord) else {
+                continue;
+            };
+            let (ox, oy) = coord.pixel_origin();
+            // The dab's box within this tile
+            let span = |center: f32, origin: u32, size: u32| {
+                let end = (size - origin).min(TILE_SIZE) as f32;
+                let lo = (center - rad - origin as f32).floor().clamp(0.0, end);
+                let hi = (center + rad - origin as f32).ceil().clamp(0.0, end);
+                lo as u32..hi as u32
+            };
+            for ty in span(cy, oy, self.height) {
+                let dy = ((oy + ty) as f32 + 0.5 - cy) / rad;
+                for tx in span(cx, ox, self.width) {
+                    let dx = ((ox + tx) as f32 + 0.5 - cx) / rad;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist > 1.0 {
+                        continue;
+                    }
+                    let falloff = 1.0 - ((dist - edge) / (1.0 - edge)).clamp(0.0, 1.0);
+                    let selected = f32::from(selection.value_at(ox + tx, oy + ty)) / 255.0;
+                    let alpha = dab_alpha * falloff * selected;
+                    let below = &mut pixels[(ty * TILE_SIZE + tx) as usize];
+                    let kept = if alpha_lock { below[3] } else { 1.0 };
+                    *below = over(paint.map(|c| c * alpha * kept), *below)
+                        .map(|c| c.clamp(0.0, 1.0));
+                    if alpha_lock {
+                        below[3] = kept;
                     }
                 }
             }
@@ -161,60 +180,72 @@ impl ColorSmudgeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tile::TILE_PIXELS;
 
-    #[test]
-    fn test_smudge_color_pickup_mixing() {
+    const TILE: TileCoord = TileCoord { tx: 0, ty: 0 };
+
+    fn engine(paint: [f32; 4]) -> ColorSmudgeEngine {
         let mut engine = ColorSmudgeEngine::new(100, 100, BlendSpace::Srgb);
-        // Fill canvas with pure Red: [255, 0, 0, 255]
-        engine.reset_with_color([255, 0, 0, 255]);
+        engine.load_tile(TILE, vec![paint; TILE_PIXELS]);
+        engine
+    }
 
-        // Brush with pure Blue: [0.0, 0.0, 1.0, 1.0]
-        let mut dab = DabInstance::new(
-            [50.0, 50.0],
-            10.0,
-            0.8,
-            [0.0, 0.0, 1.0, 1.0],
-            0.0,
-            0.0,
-            1.0,
-            1.0,
-            0.0,
-            0.0,
-        );
+    fn dab(color: [f32; 4]) -> DabInstance {
+        DabInstance::new([50.0, 50.0], 10.0, 0.8, color, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+    }
 
-        // Blend with color_rate 0.5 (50% blue brush + 50% red canvas = purple)
-        engine.blend_dab(&mut dab, 0.5, 0.5);
+    fn blend(engine: &mut ColorSmudgeEngine, dab: &mut DabInstance, smudge: f32, color: f32) {
+        engine.blend_dab(dab, smudge, color, false, &SelectionMask::new(100, 100));
+    }
 
-        assert!((dab.color[0] - 0.5).abs() < 0.05, "Red channel should be ~0.5");
-        assert!((dab.color[1] - 0.0).abs() < 0.05, "Green channel should be 0.0");
-        assert!((dab.color[2] - 0.5).abs() < 0.05, "Blue channel should be ~0.5");
+    fn assert_near(got: [f32; 4], want: [f32; 4]) {
+        let near = got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01);
+        assert!(near, "{got:?} is not {want:?}");
     }
 
     #[test]
-    fn test_smudge_pure_blender() {
-        let mut engine = ColorSmudgeEngine::new(100, 100, BlendSpace::Srgb);
-        // Fill canvas with Green: [0, 255, 0, 255]
-        engine.reset_with_color([0, 255, 0, 255]);
+    fn a_dab_mixes_with_the_paint_under_it() {
+        let mut dab = dab([0.0, 0.0, 1.0, 1.0]);
+        blend(&mut engine([1.0, 0.0, 0.0, 1.0]), &mut dab, 0.5, 0.5);
+        assert_near(dab.color, [0.5, 0.0, 0.5, 1.0]);
+    }
 
-        // Brush with White, but color_rate = 0.0 (pure blender)
-        let mut dab = DabInstance::new(
-            [30.0, 30.0],
-            8.0,
-            0.9,
-            [1.0, 1.0, 1.0, 1.0],
-            0.0,
-            0.0,
-            1.0,
-            1.0,
-            0.0,
-            0.0,
+    #[test]
+    fn a_blender_only_moves_the_paint() {
+        let mut dab = dab([1.0, 1.0, 1.0, 1.0]);
+        blend(&mut engine([0.0, 1.0, 0.0, 1.0]), &mut dab, 1.0, 0.0);
+        assert_near(dab.color, [0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn over_nothing_the_brush_keeps_its_color() {
+        let mut dab = dab([0.0, 0.0, 1.0, 1.0]);
+        blend(&mut engine([0.0; 4]), &mut dab, 0.0, 0.3);
+        assert_near(dab.color, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_next_dab_picks_up_what_the_last_one_put_down() {
+        let mut engine = engine([0.0; 4]);
+        blend(&mut engine, &mut dab([1.0, 0.0, 0.0, 1.0]), 0.0, 1.0);
+        let mut next = dab([0.0, 0.0, 1.0, 1.0]);
+        blend(&mut engine, &mut next, 0.0, 0.0);
+        assert_near(next.color, [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn what_the_layer_does_not_take_is_not_picked_up() {
+        let mut outside = SelectionMask::new(100, 100);
+        outside.select_rect(
+            glam::Vec2::new(0.0, 0.0),
+            glam::Vec2::new(10.0, 10.0),
+            crate::selection::SelectionMode::Replace,
         );
-
-        engine.blend_dab(&mut dab, 1.0, 0.0);
-
-        // Color should be entirely picked up from canvas (Green)
-        assert!((dab.color[0] - 0.0).abs() < 0.05);
-        assert!((dab.color[1] - 1.0).abs() < 0.05);
-        assert!((dab.color[2] - 0.0).abs() < 0.05);
+        let all = SelectionMask::new(100, 100);
+        for (alpha_lock, selection) in [(true, &all), (false, &outside)] {
+            let mut engine = engine([0.0; 4]);
+            engine.blend_dab(&mut dab([1.0, 0.0, 0.0, 1.0]), 0.0, 1.0, alpha_lock, selection);
+            assert_near(engine.sample_color(50.0, 50.0, 4.0), [0.0; 4]);
+        }
     }
 }

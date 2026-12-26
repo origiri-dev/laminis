@@ -14,7 +14,7 @@ use crate::filter::{
 };
 use crate::flood_fill::{FillReference, FillSettings, compute_flood_fill_mask};
 use crate::guides::{CanvasGuides, ShapeKind, generate_shape_outline_dabs};
-use crate::history::HistoryManager;
+use crate::history::{HistoryApplied, HistoryManager, LayerOrder, TileChange};
 use crate::layer::{
     Layer, LayerMetadata, effective_opacity, effective_visibility, is_effectively_locked,
 };
@@ -27,6 +27,9 @@ use crate::tile::{
 };
 use crate::transform::CanvasTransform;
 use crate::transform_session::{TransformParams, TransformSession};
+
+/// How many tiles one readback buffer holds at most: 32 MiB of 16-bit tiles.
+const READBACK_TILES: usize = 64;
 
 /// Central 2D GPU-accelerated sparse-tile canvas engine.
 ///
@@ -178,8 +181,24 @@ impl Canvas {
         !is_effectively_locked(&self.layers, self.active_layer_idx)
     }
 
+    fn layer_order(&self) -> LayerOrder {
+        LayerOrder::of(&self.layers, self.active_layer_idx)
+    }
+
+    /// Makes what changed since `before` one undo step.
+    fn record_layers(
+        &mut self,
+        before: LayerOrder,
+        removed: Vec<Layer>,
+        tiles: Option<TileChange>,
+    ) {
+        self.history
+            .push_layers(before, removed, tiles, &mut self.tile_pool);
+    }
+
     /// Adds a new empty sparse raster layer above the active layer (or inside it if active is a folder).
     pub fn add_layer(&mut self, _device: &wgpu::Device, name: &str) -> u32 {
+        let before = self.layer_order();
         let id = self.next_layer_id;
         self.next_layer_id += 1;
         let mut layer = Layer::new(id, name.to_string());
@@ -196,11 +215,13 @@ impl Canvas {
         };
         self.layers.insert(insert_idx, layer);
         self.active_layer_idx = insert_idx;
+        self.record_layers(before, Vec::new(), None);
         id
     }
 
     /// Adds a new organizational layer folder above the active layer.
     pub fn add_folder(&mut self, name: &str) -> u32 {
+        let before = self.layer_order();
         let id = self.next_layer_id;
         self.next_layer_id += 1;
         let mut folder = Layer::new_folder(id, name.to_string());
@@ -210,6 +231,7 @@ impl Canvas {
         let insert_idx = (self.active_layer_idx + 1).min(self.layers.len());
         self.layers.insert(insert_idx, folder);
         self.active_layer_idx = insert_idx;
+        self.record_layers(before, Vec::new(), None);
         id
     }
 
@@ -266,16 +288,17 @@ impl Canvas {
 
         let mut indices_desc: Vec<usize> = to_remove.into_iter().collect();
         indices_desc.sort_unstable_by(|a, b| b.cmp(a));
+        let before = self.layer_order();
+        let mut removed = Vec::with_capacity(indices_desc.len());
         for idx in indices_desc {
-            let mut removed = self.layers.remove(idx);
-            let affected: Vec<TileCoord> = removed.tiles.coords().collect();
-            self.history.prune_layer(removed.id, &mut self.tile_pool);
-            removed.clear(&mut self.tile_pool);
-            self.mark_tiles_dirty(affected);
+            let layer = self.layers.remove(idx);
+            self.dirty_tiles.extend(layer.tiles.coords());
+            removed.push(layer);
         }
         if self.active_layer_idx >= self.layers.len() {
             self.active_layer_idx = self.layers.len() - 1;
         }
+        self.record_layers(before, removed, None);
         self.mark_all_occupied_dirty();
         true
     }
@@ -326,17 +349,19 @@ impl Canvas {
             });
         }
 
+        let before = self.layer_order();
         let insert_pos = (*subtree.iter().max().unwrap_or(&index) + 1).min(self.layers.len());
         for (offset, cloned) in clones.into_iter().enumerate() {
             self.layers.insert(insert_pos + offset, cloned);
         }
         self.active_layer_idx = (insert_pos + subtree.len() - 1).min(self.layers.len() - 1);
+        self.record_layers(before, Vec::new(), None);
         self.mark_all_occupied_dirty();
         true
     }
 
     /// GPU-merges raster layer `index` down onto the raster layer immediately below (`index - 1`),
-    /// preserving blend mode, opacity, and clipping mask, with CoW undo snapshot on the target layer.
+    /// preserving blend mode, opacity, and clipping mask. One undo step brings both layers back.
     pub fn merge_down(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: usize) -> bool {
         if index == 0 || index >= self.layers.len() {
             return false;
@@ -350,17 +375,20 @@ impl Canvas {
             return false;
         }
 
+        let before = self.layer_order();
+        let mut lower_change = None;
         let upper_opacity = self.layers[index].opacity;
         let upper_blend = self.layers[index].blend_mode;
         let upper_clipped = self.layers[index].clip_to_below;
         let upper_coords: Vec<TileCoord> = self.layers[index].tiles.coords().collect();
 
         if !upper_coords.is_empty() && upper_opacity > 0.001 {
-            // 1. Record CoW undo snapshot on the lower target layer
-            let lower_id = self.layers[index - 1].id;
-            let snapshot = self.layers[index - 1].tiles.snapshot_tiles(&upper_coords);
-            self.history
-                .push_tiles(lower_id, snapshot, &mut self.tile_pool);
+            // 1. CoW snapshot of the lower target layer
+            let lower = &self.layers[index - 1];
+            lower_change = Some(TileChange {
+                layer_id: lower.id,
+                tiles: lower.tiles.snapshot_tiles(&upper_coords),
+            });
 
             // 2. GPU-blend each occupied upper tile onto the lower layer in a dedicated encoder
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -394,10 +422,9 @@ impl Canvas {
         }
 
         // 3. Remove upper layer
-        let mut removed = self.layers.remove(index);
-        self.history.prune_layer(removed.id, &mut self.tile_pool);
-        removed.clear(&mut self.tile_pool);
+        let upper = self.layers.remove(index);
         self.active_layer_idx = index - 1;
+        self.record_layers(before, vec![upper], lower_change);
         self.mark_all_occupied_dirty();
         true
     }
@@ -443,8 +470,10 @@ impl Canvas {
             queue.submit(Some(encoder.finish()));
         }
 
+        let before = self.layer_order();
         self.layers.push(merged);
         self.active_layer_idx = self.layers.len() - 1;
+        self.record_layers(before, Vec::new(), None);
         self.mark_all_occupied_dirty();
         id
     }
@@ -462,6 +491,7 @@ impl Canvas {
             return false;
         }
 
+        let before = self.layer_order();
         let active_id = self.layers[self.active_layer_idx].id;
         let target_id = self.layers[to_index].id;
         let moving_up = to_index > from_index;
@@ -510,6 +540,7 @@ impl Canvas {
         if let Some(new_active) = self.layers.iter().position(|l| l.id == active_id) {
             self.active_layer_idx = new_active;
         }
+        self.record_layers(before, Vec::new(), None);
         self.mark_all_occupied_dirty();
         true
     }
@@ -623,13 +654,56 @@ impl Canvas {
         self.layers.iter().map(|l| l.metadata()).collect()
     }
 
-    /// Configures the stroke blend mode (`Normal` or `Erase`) at stroke start.
-    pub fn begin_stroke(&mut self, mode: StrokeBlendMode) {
+    /// Starts a stroke that paints or erases. `opacity` is how much of it reaches the layer as a
+    /// whole: dabs over each other never exceed it.
+    pub fn begin_stroke(&mut self, mode: StrokeBlendMode, opacity: f32) {
         self.scratch.mode = mode;
+        self.scratch.opacity = opacity.clamp(0.0, 1.0);
+        self.smudge_engine.clear();
     }
 
     /// Renders incoming stroke dabs into the affected sparse scratch tiles.
     pub fn render_dabs(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dabs: &[DabInstance],
+    ) {
+        let dabs = self.with_symmetry(dabs);
+        self.draw_dabs(device, queue, encoder, &dabs);
+    }
+
+    /// The dabs and their copies across the symmetry ruler.
+    fn with_symmetry(&self, dabs: &[DabInstance]) -> Vec<DabInstance> {
+        self.guides
+            .symmetry
+            .expand_dabs(dabs, self.width as f32, self.height as f32)
+    }
+
+    /// The tiles `dabs` may touch, in order.
+    fn dab_tiles(&self, dabs: &[DabInstance]) -> Vec<TileCoord> {
+        let touched: HashSet<TileCoord> = dabs
+            .iter()
+            .flat_map(|dab| {
+                let max_r = dab.radius * dab.aspect_ratio.max(1.0) + 2.0;
+                let [x, y] = dab.position;
+                tiles_for_rect(
+                    x - max_r,
+                    y - max_r,
+                    x + max_r,
+                    y + max_r,
+                    self.width,
+                    self.height,
+                )
+            })
+            .collect();
+        let mut coords: Vec<TileCoord> = touched.into_iter().collect();
+        coords.sort_unstable();
+        coords
+    }
+
+    fn draw_dabs(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -641,41 +715,10 @@ impl Canvas {
         }
         self.hydrate_layer(self.active_layer_idx, device, queue);
 
-        let expanded_storage;
-        let effective_dabs: &[DabInstance] = if self.guides.symmetry.is_active() {
-            expanded_storage =
-                self.guides
-                    .symmetry
-                    .expand_dabs(dabs, self.width as f32, self.height as f32);
-            &expanded_storage
-        } else {
-            dabs
-        };
-
-        let mut touched: HashSet<TileCoord> = HashSet::new();
-        for dab in effective_dabs {
-            let max_r = dab.radius * dab.aspect_ratio.max(1.0) + 2.0;
-            let coords = tiles_for_rect(
-                dab.position[0] - max_r,
-                dab.position[1] - max_r,
-                dab.position[0] + max_r,
-                dab.position[1] + max_r,
-                self.width,
-                self.height,
-            );
-            touched.extend(coords);
-
-            if self.scratch.mode == StrokeBlendMode::Normal {
-                self.smudge_engine.stamp_shadow(dab);
-            }
-        }
-
-        if touched.is_empty() {
+        let sorted_coords = self.dab_tiles(dabs);
+        if sorted_coords.is_empty() {
             return;
         }
-
-        let mut sorted_coords: Vec<TileCoord> = touched.into_iter().collect();
-        sorted_coords.sort_unstable();
 
         // Ensure writable scratch tiles exist for every touched coordinate
         for &coord in &sorted_coords {
@@ -696,14 +739,14 @@ impl Canvas {
             queue,
             encoder,
             &targets,
-            effective_dabs,
+            dabs,
             self.width,
             self.height,
         );
     }
 
-    /// Renders incoming stroke dabs with real-time canvas color pickup and smudge blending
-    /// (bypassed when erasing).
+    /// Renders incoming stroke dabs that mix with the paint already on the active layer
+    /// ([`ColorSmudgeEngine`]). Erasing and brushes of pure color do not mix.
     pub fn render_dabs_with_smudge(
         &mut self,
         device: &wgpu::Device,
@@ -713,27 +756,76 @@ impl Canvas {
         smudge_rate: f32,
         color_rate: f32,
     ) {
-        if dabs.is_empty() {
-            return;
-        }
-
         if self.scratch.mode == StrokeBlendMode::Erase || (smudge_rate <= 0.0 && color_rate >= 1.0)
         {
             self.render_dabs(device, queue, encoder, dabs);
             return;
         }
-
-        let mut blended_dabs = dabs.to_vec();
-        for dab in &mut blended_dabs {
-            self.smudge_engine.blend_dab(dab, smudge_rate, color_rate);
+        if dabs.is_empty() || !self.can_paint_active_layer() {
+            return;
         }
 
-        self.render_dabs(device, queue, encoder, &blended_dabs);
+        let mut dabs = self.with_symmetry(dabs);
+        self.load_paint(device, queue, encoder, &dabs);
+        let alpha_lock = self.active_layer().alpha_lock;
+        for dab in &mut dabs {
+            self.smudge_engine
+                .blend_dab(dab, smudge_rate, color_rate, alpha_lock, &self.selection);
+        }
+        self.draw_dabs(device, queue, encoder, &dabs);
+    }
+
+    /// Gives the smudge engine the active layer's pixels under `dabs`, where the stroke has not
+    /// been yet.
+    fn load_paint(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dabs: &[DabInstance],
+    ) {
+        let layer = &self.layers[self.active_layer_idx];
+        let mut on_gpu: Vec<(TileCoord, Arc<TileTexture>)> = Vec::new();
+        for coord in self.dab_tiles(dabs) {
+            if self.smudge_engine.has_tile(coord) {
+                continue;
+            }
+            let pixels = match layer.tiles.get_slot(coord) {
+                Some(TileSlot::Gpu(tile)) => {
+                    on_gpu.push((coord, tile.clone()));
+                    continue;
+                }
+                Some(slot) => self.slot_pixels(device, queue, slot),
+                None => vec![[0.0; 4]; TILE_PIXELS],
+            };
+            self.smudge_engine.load_tile(coord, pixels);
+        }
+        if on_gpu.is_empty() {
+            return;
+        }
+
+        // What `encoder` recorded so far, such as the stroke before, is part of what is read.
+        let recorded = std::mem::replace(
+            encoder,
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Canvas Encoder After Paint Pickup"),
+            }),
+        );
+        queue.submit([recorded.finish()]);
+        for batch in on_gpu.chunks(READBACK_TILES) {
+            let tiles: Vec<&TileTexture> = batch.iter().map(|(_, tile)| tile.as_ref()).collect();
+            let read = Self::read_tiles_bytes(self.pixel_format, device, queue, &tiles);
+            for ((coord, _), bytes) in batch.iter().zip(read) {
+                self.smudge_engine
+                    .load_tile(*coord, self.pixel_format.decode(&bytes));
+            }
+        }
     }
 
     /// Commits the in-flight stroke from sparse scratch tiles into the active layer using
     /// zero-copy CoW history snapshots, then returns scratch tiles to the pool.
     pub fn commit_stroke(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        self.smudge_engine.clear();
         if self.active_stroke_tiles.is_empty() {
             self.scratch.clear(&mut self.tile_pool);
             return;
@@ -743,6 +835,7 @@ impl Canvas {
         coords.sort_unstable();
 
         let mode = self.scratch.mode;
+        let opacity = self.scratch.opacity;
         let alpha_lock = self.layers[self.active_layer_idx].alpha_lock;
         if (alpha_lock && mode == StrokeBlendMode::Erase) || !self.can_paint_active_layer() {
             self.scratch.clear(&mut self.tile_pool);
@@ -781,6 +874,7 @@ impl Canvas {
                 layer_tile.as_ref(),
                 mode,
                 alpha_lock,
+                opacity,
             );
             self.dirty_tiles.insert(coord);
         }
@@ -791,35 +885,51 @@ impl Canvas {
 
     /// Cancels the in-flight stroke and returns scratch tiles to the pool.
     pub fn cancel_stroke(&mut self) {
+        self.smudge_engine.clear();
         let coords: Vec<TileCoord> = self.active_stroke_tiles.drain().collect();
         self.dirty_tiles.extend(coords);
         self.scratch.clear(&mut self.tile_pool);
     }
 
-    /// Zero-copy CoW Undo: swaps pre-edit tile handles back into the target layer.
+    /// Undoes the latest step: swaps tiles back, and layers that were added, removed or moved.
+    /// Not during a stroke, a transform or a filter.
     pub fn undo(&mut self) -> bool {
-        if self.filter_session.is_some() || self.transform_session.is_some() {
+        if self.is_editing() {
             return false;
         }
-        if let Some(affected) = self.history.undo(&mut self.layers) {
-            self.dirty_tiles.extend(affected);
-            true
-        } else {
-            false
-        }
+        let applied = self
+            .history
+            .undo(&mut self.layers, &mut self.active_layer_idx);
+        self.show_applied(applied)
     }
 
-    /// Zero-copy CoW Redo: swaps post-edit tile handles back into the target layer.
+    /// Redoes the latest undone step, as [`Self::undo`] does.
     pub fn redo(&mut self) -> bool {
-        if self.filter_session.is_some() || self.transform_session.is_some() {
+        if self.is_editing() {
             return false;
         }
-        if let Some(affected) = self.history.redo(&mut self.layers) {
-            self.dirty_tiles.extend(affected);
-            true
-        } else {
-            false
+        let applied = self
+            .history
+            .redo(&mut self.layers, &mut self.active_layer_idx);
+        self.show_applied(applied)
+    }
+
+    /// Whether an edit is in progress on the active layer.
+    fn is_editing(&self) -> bool {
+        self.filter_session.is_some()
+            || self.transform_session.is_some()
+            || !self.active_stroke_tiles.is_empty()
+    }
+
+    fn show_applied(&mut self, applied: Option<HistoryApplied>) -> bool {
+        let Some(applied) = applied else {
+            return false;
+        };
+        self.dirty_tiles.extend(applied.tiles);
+        if applied.layers_changed {
+            self.mark_all_occupied_dirty();
         }
+        true
     }
 
     /// Releases all idle pooled GPU tiles (e.g. when moving a document tab to the background).
@@ -2047,11 +2157,12 @@ impl Canvas {
             if dabs.is_empty() {
                 return false;
             }
-            self.begin_stroke(if erase {
+            let mode = if erase {
                 StrokeBlendMode::Erase
             } else {
                 StrokeBlendMode::Normal
-            });
+            };
+            self.begin_stroke(mode, s.opacity);
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Raster Shape Outline Encoder"),
             });
@@ -2139,7 +2250,7 @@ impl Canvas {
         self.history
             .push_tiles(layer_id, snapshot, &mut self.tile_pool);
 
-        let src_a_base = brush_settings.color[3].clamp(0.0, 1.0);
+        let src_a_base = (brush_settings.color[3] * brush_settings.opacity).clamp(0.0, 1.0);
         let [r, g, b, _] = brush_settings.color;
         let paint = self.pixel_format.blend_space.enter([r, g, b, 1.0]);
 
@@ -2288,38 +2399,46 @@ impl Canvas {
         queue: &wgpu::Queue,
         tile: &TileTexture,
     ) -> Vec<u8> {
-        let bytes_per_row = TILE_SIZE * format.bytes_per_pixel() as u32;
-        let byte_size = (bytes_per_row * TILE_SIZE) as u64;
+        Self::read_tiles_bytes(format, device, queue, &[tile])
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// Reads several tiles back, waiting for the GPU once.
+    fn read_tiles_bytes(
+        format: PixelFormat,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tiles: &[&TileTexture],
+    ) -> Vec<Vec<u8>> {
+        let tile_size = tile_byte_size(format);
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Tile Raw Readback Buffer"),
-            size: byte_size,
+            size: (tile_size * tiles.len()) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Tile Raw Readback Encoder"),
         });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tile.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(TILE_SIZE),
+        for (i, tile) in tiles.iter().enumerate() {
+            encoder.copy_texture_to_buffer(
+                tile.texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: (tile_size * i) as u64,
+                        bytes_per_row: Some(TILE_SIZE * format.bytes_per_pixel() as u32),
+                        rows_per_image: Some(TILE_SIZE),
+                    },
                 },
-            },
-            wgpu::Extent3d {
-                width: TILE_SIZE,
-                height: TILE_SIZE,
-                depth_or_array_layers: 1,
-            },
-        );
+                wgpu::Extent3d {
+                    width: TILE_SIZE,
+                    height: TILE_SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         queue.submit(Some(encoder.finish()));
 
         let slice = staging.slice(..);
@@ -2329,10 +2448,12 @@ impl Canvas {
         });
         device.poll(wgpu::PollType::wait_indefinitely()).ok();
 
-        let mut out = vec![0u8; byte_size as usize];
+        let mut out = vec![vec![0u8; tile_size]; tiles.len()];
         if let Ok(Ok(())) = rx.recv() {
             if let Ok(view) = slice.get_mapped_range() {
-                out.copy_from_slice(&view);
+                for (i, bytes) in out.iter_mut().enumerate() {
+                    bytes.copy_from_slice(&view[tile_size * i..tile_size * (i + 1)]);
+                }
             }
             staging.unmap();
         }

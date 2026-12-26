@@ -8,6 +8,7 @@ struct TileBlendUniforms {
     scratch_mode: u32, // 0 = none, 1 = normal, 2 = erase, 3 = normal + alpha_lock
     flags: u32,        // bit 0: has_clip_mask, bit 1: solid_src
     solid_color: vec4<f32>,
+    scratch_opacity: f32, // of the whole live stroke
 };
 
 @group(0) @binding(0) var<uniform> u_blend: TileBlendUniforms;
@@ -42,7 +43,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if ((u_blend.flags & 2u) != 0u) {
         src = u_blend.solid_color;
     }
-    let sc = textureSample(t_scratch, s_tile, in.uv);
+    let sc = textureSample(t_scratch, s_tile, in.uv) * u_blend.scratch_opacity;
     let clip_sample = textureSample(t_clip_mask, s_tile, in.uv);
 
     if (u_blend.scratch_mode == 1u) {

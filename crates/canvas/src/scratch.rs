@@ -19,6 +19,8 @@ pub enum StrokeBlendMode {
 pub struct ScratchBuffer {
     pub tiles: SparseTileGrid,
     pub mode: StrokeBlendMode,
+    /// How much of the stroke reaches the layer, on top of what its dabs accumulated.
+    pub opacity: f32,
 }
 
 impl ScratchBuffer {
@@ -26,6 +28,7 @@ impl ScratchBuffer {
         Self {
             tiles: SparseTileGrid::new(),
             mode: StrokeBlendMode::Normal,
+            opacity: 1.0,
         }
     }
 

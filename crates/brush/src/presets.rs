@@ -44,6 +44,8 @@ impl BrushPreset {
             Self::HardRound => BrushSettings {
                 radius: size,
                 color: base_color,
+                opacity: 1.0,
+                flow: 1.0,
                 hardness: 0.95,
                 spacing_ratio: 0.08,
                 tip_mode: 0.0,
@@ -78,6 +80,8 @@ impl BrushPreset {
             Self::SoftAirbrush => BrushSettings {
                 radius: size * 1.5,
                 color: base_color,
+                opacity: 1.0,
+                flow: 1.0,
                 hardness: 0.0,
                 spacing_ratio: 0.04,
                 tip_mode: 2.0, // Gaussian Soft
@@ -109,6 +113,8 @@ impl BrushPreset {
             Self::Pencil => BrushSettings {
                 radius: size * 0.85,
                 color: base_color,
+                opacity: 1.0,
+                flow: 1.0,
                 hardness: 0.85,
                 spacing_ratio: 0.08,
                 tip_mode: 1.0, // Pencil Grain
@@ -140,6 +146,8 @@ impl BrushPreset {
             Self::Calligraphy => BrushSettings {
                 radius: size * 1.25,
                 color: base_color,
+                opacity: 1.0,
+                flow: 1.0,
                 hardness: 0.92,
                 spacing_ratio: 0.06,
                 tip_mode: 3.0, // Flat Chisel
@@ -174,6 +182,8 @@ impl BrushPreset {
             Self::Watercolor => BrushSettings {
                 radius: size * 1.3,
                 color: base_color,
+                opacity: 1.0,
+                flow: 1.0,
                 hardness: 0.65,
                 spacing_ratio: 0.08,
                 tip_mode: 0.0,
@@ -205,6 +215,8 @@ impl BrushPreset {
             Self::OilSmudge => BrushSettings {
                 radius: size * 1.1,
                 color: base_color,
+                opacity: 1.0,
+                flow: 1.0,
                 hardness: 0.80,
                 spacing_ratio: 0.07,
                 tip_mode: 0.0,
@@ -239,6 +251,8 @@ impl BrushPreset {
             Self::Eraser => BrushSettings {
                 radius: size * 1.5,
                 color: [1.0, 1.0, 1.0, 1.0],
+                opacity: 1.0,
+                flow: 1.0,
                 hardness: 0.90,
                 spacing_ratio: 0.09,
                 tip_mode: 0.0,

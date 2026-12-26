@@ -3,6 +3,12 @@
 //! Instead of copying pixels on undo/redo, each history step holds `Option<TileSlot>`
 //! references to the pre-edit tiles. Recent steps stay GPU-resident for nanosecond swaps,
 //! while older steps can be offloaded to LZ4-compressed CPU memory.
+//!
+//! A step that changes which layers there are, or their order, holds the order before it and
+//! owns the layers that are not in the document while the step is on its stack. The steps
+//! before it still find their layer: undoing brings it back first.
+
+use std::collections::HashMap;
 
 use crate::layer::Layer;
 use crate::tile::{TileCoord, TilePool, TileSlot, TileTexture};
@@ -13,10 +19,140 @@ const DEFAULT_MAX_HISTORY_TILES: usize = 512;
 /// Number of most-recent undo steps kept GPU-resident when offloading old history.
 const DEFAULT_GPU_RECENT_STEPS: usize = 8;
 
-/// A single tile-level undo/redo snapshot targeting a specific layer.
-pub struct HistoryEntry {
+/// Which layers there are, bottom to top, what folder each is in, and which one is active.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerOrder {
+    /// `(layer id, parent folder id)`.
+    layers: Vec<(u32, Option<u32>)>,
+    active_id: Option<u32>,
+}
+
+impl LayerOrder {
+    pub fn of(layers: &[Layer], active_idx: usize) -> Self {
+        Self {
+            layers: layers.iter().map(|l| (l.id, l.parent_id)).collect(),
+            active_id: layers.get(active_idx).map(|l| l.id),
+        }
+    }
+}
+
+/// The tiles one layer had.
+pub struct TileChange {
     pub layer_id: u32,
     pub tiles: Vec<(TileCoord, Option<TileSlot>)>,
+}
+
+/// The layers there were.
+struct OrderChange {
+    order: LayerOrder,
+    /// The layers of `order` that are not in the document now.
+    detached: Vec<Layer>,
+}
+
+/// One undo/redo step: what to put back, tiles, layers or both.
+#[derive(Default)]
+struct HistoryEntry {
+    order: Option<OrderChange>,
+    tiles: Option<TileChange>,
+}
+
+/// What an undo or redo changed.
+pub struct HistoryApplied {
+    /// The tiles swapped in one layer.
+    pub tiles: Vec<TileCoord>,
+    /// Whether layers were added, removed or moved.
+    pub layers_changed: bool,
+}
+
+impl HistoryEntry {
+    /// Puts the step's state into the document. Returns the step that reverses it.
+    fn apply(self, layers: &mut Vec<Layer>, active_idx: &mut usize) -> (Self, HistoryApplied) {
+        let mut inverse = Self::default();
+        let mut applied = HistoryApplied {
+            tiles: Vec::new(),
+            layers_changed: false,
+        };
+        if let Some(OrderChange { order, detached }) = self.order {
+            let now = LayerOrder::of(layers, *active_idx);
+            let mut by_id: HashMap<u32, Layer> = layers
+                .drain(..)
+                .chain(detached)
+                .map(|layer| (layer.id, layer))
+                .collect();
+            for (id, parent_id) in order.layers {
+                if let Some(mut layer) = by_id.remove(&id) {
+                    layer.parent_id = parent_id;
+                    layers.push(layer);
+                }
+            }
+            *active_idx = layers
+                .iter()
+                .position(|l| Some(l.id) == order.active_id)
+                .unwrap_or(0);
+            inverse.order = Some(OrderChange {
+                order: now,
+                detached: by_id.into_values().collect(),
+            });
+            applied.layers_changed = true;
+        }
+        if let Some(TileChange { layer_id, tiles }) = self.tiles
+            && let Some(layer) = layers.iter_mut().find(|l| l.id == layer_id)
+        {
+            applied.tiles = tiles.iter().map(|(coord, _)| *coord).collect();
+            inverse.tiles = Some(TileChange {
+                layer_id,
+                tiles: layer.tiles.swap_tiles(tiles),
+            });
+        }
+        (inverse, applied)
+    }
+
+    fn gpu_tile_count(&self) -> usize {
+        let is_gpu = |slot: &TileSlot| matches!(slot, TileSlot::Gpu(_));
+        let swapped = self.tiles.iter().flat_map(|change| &change.tiles);
+        let detached = self.order.iter().flat_map(|change| &change.detached);
+        swapped
+            .filter(|(_, slot)| slot.as_ref().is_some_and(is_gpu))
+            .count()
+            + detached.map(|layer| layer.tiles.iter().count()).sum::<usize>()
+    }
+
+    /// Replaces its GPU tiles by what `compress_fn` makes of them. Returns how many there were.
+    fn offload<F>(&mut self, pool: &mut TilePool, compress_fn: &mut F) -> usize
+    where
+        F: FnMut(&TileTexture) -> Option<TileSlot>,
+    {
+        let mut offloaded = 0;
+        for (_, slot_opt) in self.tiles.iter_mut().flat_map(|change| &mut change.tiles) {
+            if let Some(TileSlot::Gpu(tex)) = slot_opt {
+                let replacement = compress_fn(tex.as_ref());
+                pool.release_slot_opt(std::mem::replace(slot_opt, replacement));
+                offloaded += 1;
+            }
+        }
+        for layer in self.order.iter_mut().flat_map(|change| &mut change.detached) {
+            let coords: Vec<TileCoord> = layer.tiles.iter().map(|(coord, _)| coord).collect();
+            for coord in coords {
+                let replacement = layer.tiles.get(coord).and_then(|tex| compress_fn(tex));
+                let old = match replacement {
+                    Some(slot) => layer.tiles.insert_slot(coord, slot),
+                    None => layer.tiles.remove_slot(coord),
+                };
+                pool.release_slot_opt(old);
+                offloaded += 1;
+            }
+        }
+        offloaded
+    }
+
+    fn release(self, pool: &mut TilePool) {
+        for (_, slot) in self.tiles.into_iter().flat_map(|change| change.tiles) {
+            pool.release_slot_opt(slot);
+        }
+        for mut layer in self.order.into_iter().flat_map(|change| change.detached) {
+            layer.clear(pool);
+        }
+    }
 }
 
 /// Manages undo/redo history via Copy-on-Write tile handle snapshots.
@@ -48,9 +184,8 @@ impl HistoryManager {
     pub fn undo_gpu_tile_count(&self) -> usize {
         self.undo_stack
             .iter()
-            .flat_map(|e| e.tiles.iter())
-            .filter(|(_, s)| matches!(s, Some(TileSlot::Gpu(_))))
-            .count()
+            .map(HistoryEntry::gpu_tile_count)
+            .sum()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -79,24 +214,47 @@ impl HistoryManager {
         if tiles.is_empty() {
             return;
         }
+        self.push(
+            HistoryEntry {
+                order: None,
+                tiles: Some(TileChange { layer_id, tiles }),
+            },
+            pool,
+        );
+    }
+
+    /// Records a change of which layers there are or of their order: the order before it, the
+    /// layers it took out of the document, and the tiles it changed in a layer that stayed.
+    pub fn push_layers(
+        &mut self,
+        before: LayerOrder,
+        removed: Vec<Layer>,
+        tiles: Option<TileChange>,
+        pool: &mut TilePool,
+    ) {
+        self.push(
+            HistoryEntry {
+                order: Some(OrderChange {
+                    order: before,
+                    detached: removed,
+                }),
+                tiles,
+            },
+            pool,
+        );
+    }
+
+    fn push(&mut self, entry: HistoryEntry, pool: &mut TilePool) {
         if self.undo_stack.len() >= self.max_steps {
-            let evicted = self.undo_stack.remove(0);
-            for (_, slot) in evicted.tiles {
-                pool.release_slot_opt(slot);
-            }
+            self.undo_stack.remove(0).release(pool);
         }
-        for entry in self.redo_stack.drain(..) {
-            for (_, slot) in entry.tiles {
-                pool.release_slot_opt(slot);
-            }
+        for undone in self.redo_stack.drain(..) {
+            undone.release(pool);
         }
-        self.undo_stack.push(HistoryEntry { layer_id, tiles });
+        self.undo_stack.push(entry);
 
         while self.undo_stack.len() > 1 && self.undo_gpu_tile_count() > self.max_tiles {
-            let evicted = self.undo_stack.remove(0);
-            for (_, slot) in evicted.tiles {
-                pool.release_slot_opt(slot);
-            }
+            self.undo_stack.remove(0).release(pool);
         }
     }
 
@@ -117,76 +275,36 @@ impl HistoryManager {
             if idx >= keep_from && gpu_count <= gpu_tile_budget {
                 break;
             }
-            for (_, slot_opt) in &mut entry.tiles {
-                if let Some(TileSlot::Gpu(tex)) = slot_opt {
-                    let replacement = compress_fn(tex.as_ref());
-                    if let Some(old) = std::mem::replace(slot_opt, replacement) {
-                        pool.release_slot(old);
-                    }
-                    gpu_count = gpu_count.saturating_sub(1);
-                }
-            }
+            gpu_count = gpu_count.saturating_sub(entry.offload(pool, &mut compress_fn));
         }
     }
 
-    /// Removes all undo/redo entries targeting `layer_id` and returns their tiles to `pool`.
-    pub fn prune_layer(&mut self, layer_id: u32, pool: &mut TilePool) {
-        let mut i = 0;
-        while i < self.undo_stack.len() {
-            if self.undo_stack[i].layer_id == layer_id {
-                let removed = self.undo_stack.remove(i);
-                for (_, slot) in removed.tiles {
-                    pool.release_slot_opt(slot);
-                }
-            } else {
-                i += 1;
-            }
-        }
-        let mut j = 0;
-        while j < self.redo_stack.len() {
-            if self.redo_stack[j].layer_id == layer_id {
-                let removed = self.redo_stack.remove(j);
-                for (_, slot) in removed.tiles {
-                    pool.release_slot_opt(slot);
-                }
-            } else {
-                j += 1;
-            }
-        }
+    /// Undoes the latest step.
+    pub fn undo(
+        &mut self,
+        layers: &mut Vec<Layer>,
+        active_idx: &mut usize,
+    ) -> Option<HistoryApplied> {
+        let (inverse, applied) = self.undo_stack.pop()?.apply(layers, active_idx);
+        self.redo_stack.push(inverse);
+        Some(applied)
     }
 
-    /// Undoes the latest step by swapping its tile handles back into the target layer.
-    pub fn undo(&mut self, layers: &mut [Layer]) -> Option<Vec<TileCoord>> {
-        let entry = self.undo_stack.pop()?;
-        let layer = layers.iter_mut().find(|l| l.id == entry.layer_id)?;
-        let affected: Vec<TileCoord> = entry.tiles.iter().map(|(c, _)| *c).collect();
-        let current = layer.tiles.swap_tiles(entry.tiles);
-        self.redo_stack.push(HistoryEntry {
-            layer_id: entry.layer_id,
-            tiles: current,
-        });
-        Some(affected)
-    }
-
-    /// Redoes the latest undone step by swapping its tile handles back into the target layer.
-    pub fn redo(&mut self, layers: &mut [Layer]) -> Option<Vec<TileCoord>> {
-        let entry = self.redo_stack.pop()?;
-        let layer = layers.iter_mut().find(|l| l.id == entry.layer_id)?;
-        let affected: Vec<TileCoord> = entry.tiles.iter().map(|(c, _)| *c).collect();
-        let current = layer.tiles.swap_tiles(entry.tiles);
-        self.undo_stack.push(HistoryEntry {
-            layer_id: entry.layer_id,
-            tiles: current,
-        });
-        Some(affected)
+    /// Redoes the latest undone step.
+    pub fn redo(
+        &mut self,
+        layers: &mut Vec<Layer>,
+        active_idx: &mut usize,
+    ) -> Option<HistoryApplied> {
+        let (inverse, applied) = self.redo_stack.pop()?.apply(layers, active_idx);
+        self.undo_stack.push(inverse);
+        Some(applied)
     }
 
     /// Clears all undo and redo entries, returning uniquely owned tiles to `pool`.
     pub fn clear(&mut self, pool: &mut TilePool) {
         for entry in self.undo_stack.drain(..).chain(self.redo_stack.drain(..)) {
-            for (_, slot) in entry.tiles {
-                pool.release_slot_opt(slot);
-            }
+            entry.release(pool);
         }
     }
 }
@@ -194,21 +312,6 @@ impl HistoryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn prune_layer_removes_matching_undo_and_redo_entries() {
-        let mut pool = TilePool::new(8, wgpu::TextureFormat::Rgba8Unorm);
-        let mut history = HistoryManager::new(16);
-
-        history.push_tiles(1, vec![(TileCoord::new(0, 0), None)], &mut pool);
-        history.push_tiles(2, vec![(TileCoord::new(1, 0), None)], &mut pool);
-        history.push_tiles(1, vec![(TileCoord::new(2, 0), None)], &mut pool);
-        assert_eq!(history.undo_len(), 3);
-
-        history.prune_layer(1, &mut pool);
-        assert_eq!(history.undo_len(), 1);
-        assert_eq!(history.undo_stack[0].layer_id, 2);
-    }
 
     #[test]
     fn max_tiles_evicts_oldest_while_keeping_latest_step() {
