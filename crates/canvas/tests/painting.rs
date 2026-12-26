@@ -484,3 +484,41 @@ fn every_brush_has_a_preview() {
         std::fs::write(path, ppm).unwrap();
     }
 }
+
+#[test]
+fn thumbnails_show_each_layer_and_follow_its_changes() {
+    for mut doc in Doc::all() {
+        doc.halves();
+        doc.canvas.add_layer(&doc.device, "above");
+        let versions = |doc: &Doc| {
+            let layers = &doc.canvas.layers;
+            (layers[0].tiles.version(), layers[1].tiles.version())
+        };
+        let empty = versions(&doc);
+        doc.paint(GREEN);
+        let painted = versions(&doc);
+        assert_eq!(painted.0, empty.0);
+        assert_ne!(painted.1, empty.1);
+
+        // Storing tiles differently changes nothing
+        doc.canvas.offload_layer(0, &doc.device, &doc.queue);
+        assert_eq!(versions(&doc), painted);
+        let pictures = doc.canvas.layer_thumbnails(&doc.device, &doc.queue, &[0, 1], 64);
+        assert_eq!(versions(&doc), painted);
+
+        let pixel = |n: usize, x: usize, y: usize| {
+            let at = (y * 64 + x) * 4;
+            std::array::from_fn(|c| f32::from(pictures[n].rgba[at + c]) / 255.0)
+        };
+        assert_eq!((pictures[0].width, pictures[0].height), (64, 64));
+        for y in [0, 31, 32, 63] {
+            assert_near(pixel(0, 31, y), RED, "left");
+            assert_near(pixel(0, 32, y), BLUE, "right");
+        }
+        assert_near(pixel(1, 32, 32), GREEN, "the dab");
+        assert_near(pixel(1, 4, 4), NOTHING, "around it");
+
+        assert!(doc.canvas.undo());
+        assert_ne!(versions(&doc).1, painted.1);
+    }
+}

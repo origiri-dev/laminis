@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use laminis_color::{BlendSpace, PixelFormat, Precision};
 
@@ -303,13 +304,34 @@ impl TilePool {
 #[derive(Clone, Default)]
 pub struct SparseTileGrid {
     tiles: HashMap<TileCoord, TileSlot>,
+    /// Which content this is; 0 is a grid nothing was ever put in.
+    version: u64,
 }
+
+/// The versions given out, to every grid.
+static VERSIONS: AtomicU64 = AtomicU64::new(1);
 
 impl SparseTileGrid {
     pub fn new() -> Self {
         Self {
             tiles: HashMap::new(),
+            version: 0,
         }
+    }
+
+    /// Tells contents apart: no two different ones have the same version, whatever grid they
+    /// are in. The same tiles may get a new version.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Says that the tiles look as they did at `version`, stored differently.
+    pub(crate) fn keep_version(&mut self, version: u64) {
+        self.version = version;
+    }
+
+    fn changed(&mut self) {
+        self.version = VERSIONS.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn get(&self, coord: TileCoord) -> Option<&Arc<TileTexture>> {
@@ -351,6 +373,7 @@ impl SparseTileGrid {
     }
 
     pub fn insert(&mut self, coord: TileCoord, tile: Arc<TileTexture>) -> Option<Arc<TileTexture>> {
+        self.changed();
         match self.tiles.insert(coord, TileSlot::Gpu(tile)) {
             Some(TileSlot::Gpu(prev)) => Some(prev),
             _ => None,
@@ -358,10 +381,12 @@ impl SparseTileGrid {
     }
 
     pub fn insert_slot(&mut self, coord: TileCoord, slot: TileSlot) -> Option<TileSlot> {
+        self.changed();
         self.tiles.insert(coord, slot)
     }
 
     pub fn remove(&mut self, coord: TileCoord) -> Option<Arc<TileTexture>> {
+        self.changed();
         match self.tiles.remove(&coord) {
             Some(TileSlot::Gpu(prev)) => Some(prev),
             _ => None,
@@ -369,6 +394,7 @@ impl SparseTileGrid {
     }
 
     pub fn remove_slot(&mut self, coord: TileCoord) -> Option<TileSlot> {
+        self.changed();
         self.tiles.remove(&coord)
     }
 
@@ -386,6 +412,7 @@ impl SparseTileGrid {
         encoder: &mut wgpu::CommandEncoder,
         pool: &mut TilePool,
     ) -> &Arc<TileTexture> {
+        self.changed();
         enum Action {
             None,
             CloneGpu(Arc<TileTexture>),
@@ -469,6 +496,7 @@ impl SparseTileGrid {
         &mut self,
         incoming: Vec<(TileCoord, Option<TileSlot>)>,
     ) -> Vec<(TileCoord, Option<TileSlot>)> {
+        self.changed();
         let mut previous = Vec::with_capacity(incoming.len());
         for (coord, new_tile) in incoming {
             let old = match new_tile {
@@ -482,6 +510,7 @@ impl SparseTileGrid {
 
     /// Releases all GPU tiles in this grid back to `pool` and clears all slots.
     pub fn clear_into_pool(&mut self, pool: &mut TilePool) {
+        self.changed();
         for (_, slot) in self.tiles.drain() {
             pool.release_slot(slot);
         }

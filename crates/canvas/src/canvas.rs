@@ -22,6 +22,7 @@ use crate::retouch::{RetouchDab, RetouchTiles, dab_reach};
 use crate::scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
 use crate::selection::{SelectionMask, SelectionMode};
 use crate::smudge::ColorSmudgeEngine;
+use crate::thumbnail::{LayerThumbnail, ThumbnailPipeline, reduction};
 use crate::tile::{
     SparseTileGrid, TILE_PIXELS, TILE_SIZE, TileCoord, TilePool, TileSlot, TileTexture,
     compress_raw_tile, decompress_tile_raw, texture_format, tile_byte_size, tiles_for_rect,
@@ -54,6 +55,7 @@ pub struct Canvas {
     pub dab_pipeline: DabPipeline,
     pub composite_pipeline: CompositePipeline,
     pub filter_pipeline: FilterPipeline,
+    thumbnail_pipeline: ThumbnailPipeline,
     pub transform: CanvasTransform,
     pub background: CanvasBackground,
     pub cursor: CursorOverlay,
@@ -89,6 +91,7 @@ impl Canvas {
         let dab_pipeline = DabPipeline::new(device, pixel_format);
         let composite_pipeline = CompositePipeline::new(device, pixel_format, display_format);
         let filter_pipeline = FilterPipeline::new(device, pixel_format);
+        let thumbnail_pipeline = ThumbnailPipeline::new(device, pixel_format);
         let transform = CanvasTransform::new(
             Vec2::new(width as f32, height as f32),
             Vec2::new(960.0, 640.0),
@@ -110,6 +113,7 @@ impl Canvas {
             dab_pipeline,
             composite_pipeline,
             filter_pipeline,
+            thumbnail_pipeline,
             transform,
             background: CanvasBackground::White,
             cursor: CursorOverlay::default(),
@@ -1072,12 +1076,14 @@ impl Canvas {
             })
             .map(|(coord, slot)| (coord, slot.clone()))
             .collect();
+        let version = layer.tiles.version();
         for (coord, slot) in away {
             let bytes = self.read_slot_raw(device, queue, &slot);
             let tile = self.tile_pool.acquire_uninitialized(device);
             tile.upload(queue, self.pixel_format, &bytes);
             self.layers[layer_idx].tiles.insert(coord, Arc::new(tile));
         }
+        self.layers[layer_idx].tiles.keep_version(version);
     }
 
     /// Offloads all GPU tiles on `layer_idx` into `Empty`, `Solid`, or LZ4 `Compressed` CPU slots.
@@ -1090,6 +1096,7 @@ impl Canvas {
             .iter()
             .map(|(c, t)| (c, t.clone()))
             .collect();
+        let version = self.layers[layer_idx].tiles.version();
         for (coord, tile) in gpu_coords {
             let raw = self.read_tile_raw(device, queue, tile.as_ref());
             let replacement = compress_raw_tile(self.pixel_format, &raw);
@@ -1099,6 +1106,7 @@ impl Canvas {
             };
             self.tile_pool.release_slot_opt(old);
         }
+        self.layers[layer_idx].tiles.keep_version(version);
     }
 
     /// Offloads every layer and shrinks the tile pool (for background document tabs).
@@ -1339,6 +1347,47 @@ impl Canvas {
             None,
             None,
         );
+    }
+
+    /// Pictures of layers by themselves, without their opacity and blending, no larger than
+    /// `max_size` pixels: every pixel is the average of those of the canvas it stands for. Waits
+    /// for the GPU once. What a layer looks like changes with its tiles' version only.
+    pub fn layer_thumbnails(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer_indices: &[usize],
+        max_size: u32,
+    ) -> Vec<LayerThumbnail> {
+        let reduction = reduction(self.width, self.height, max_size);
+        let mut borrowed: Vec<Arc<TileTexture>> = Vec::new();
+        let mut layers = Vec::with_capacity(layer_indices.len());
+        for &index in layer_indices {
+            let mut tiles = Vec::new();
+            for (coord, slot) in self.layers[index].tiles.iter_slots() {
+                let tile = if let TileSlot::Gpu(tile) = slot {
+                    tile.clone()
+                } else {
+                    // Put away: brought back for as long as it takes
+                    let bytes = self.read_slot_raw(device, queue, slot);
+                    let tile = Arc::new(self.tile_pool.acquire_uninitialized(device));
+                    tile.upload(queue, self.pixel_format, &bytes);
+                    borrowed.push(tile.clone());
+                    tile
+                };
+                tiles.push((coord, tile));
+            }
+            layers.push(tiles);
+        }
+        let size = (self.width.div_ceil(reduction), self.height.div_ceil(reduction));
+        let thumbnails = self
+            .thumbnail_pipeline
+            .render(device, queue, &layers, size, reduction);
+        drop(layers);
+        for tile in borrowed {
+            self.tile_pool.release(tile);
+        }
+        thumbnails
     }
 
     /// Returns the currently visible canvas region normalized to `[0.0, 1.0]` as `[x, y, w, h]`
@@ -2445,6 +2494,7 @@ impl Canvas {
             self.composite_pipeline =
                 CompositePipeline::new(device, pixel_format, self.display_format);
             self.filter_pipeline = FilterPipeline::new(device, pixel_format);
+            self.thumbnail_pipeline = ThumbnailPipeline::new(device, pixel_format);
         }
 
         self.width = w;

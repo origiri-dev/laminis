@@ -23,6 +23,7 @@ mod retouch;
 pub mod scratch;
 pub mod selection;
 pub mod smudge;
+pub mod thumbnail;
 pub mod tile;
 pub mod transform;
 pub mod transform_session;
@@ -44,6 +45,7 @@ pub use preview::BrushPreviewer;
 pub use scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
 pub use selection::{SelectionMask, SelectionMode};
 pub use smudge::ColorSmudgeEngine;
+pub use thumbnail::LayerThumbnail;
 pub use tile::{
     CompressedTile, SparseTileGrid, TILE_SIZE, TileCoord, TilePool,
     TileSlot, TileTexture,
