@@ -1,8 +1,10 @@
 // Full-tile shader used to commit a scratch tile onto a layer tile.
 // Pipeline blend state selects Normal (premultiplied Source-Over) or Erase (Destination-Out).
+// Concatenated after `stroke.wgsl`.
 
 struct CommitUniforms {
-    opacity: f32, // of the whole stroke
+    opacity: f32,  // of the whole stroke
+    wet_edge: f32, // of the whole stroke
 };
 
 @group(0) @binding(0) var t_src: texture_2d<f32>;
@@ -29,5 +31,5 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOutput {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(t_src, s_src, in.uv) * u_commit.opacity;
+    return stroke_paint(textureSample(t_src, s_src, in.uv), u_commit.opacity, u_commit.wet_edge);
 }

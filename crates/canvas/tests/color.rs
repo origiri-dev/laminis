@@ -5,7 +5,7 @@ use glam::Vec2;
 use laminis_brush::DabInstance;
 use laminis_canvas::{
     BlendMode, BlendSpace, Canvas, CanvasBackground, FillSettings, FilterKind, PixelFormat,
-    Precision, StrokeBlendMode, TILE_SIZE, TileCoord, TileSlot, TransformParams,
+    Precision, StrokeStyle, TILE_SIZE, TileCoord, TileSlot, TransformParams,
 };
 use laminis_color::{composite, linear_to_srgb, over, srgb_to_linear};
 
@@ -160,11 +160,10 @@ fn painted_colors_are_the_colors_picked() {
                 1.0,
                 1.0,
                 0.0,
-                0.0,
             )
         };
         let paint = |canvas: &mut Canvas, alpha: f32| {
-            canvas.begin_stroke(StrokeBlendMode::Normal, 1.0);
+            canvas.begin_stroke(StrokeStyle::default());
             gpu.submit(|encoder| {
                 canvas.render_dabs(&gpu.device, &gpu.queue, encoder, &[dab(alpha)]);
                 canvas.commit_stroke(&gpu.device, encoder);

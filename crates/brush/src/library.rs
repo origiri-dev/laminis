@@ -4,6 +4,7 @@
 //! `brushes/` directory (`AppPaths::brushes_dir()`), allowing artists to
 //! duplicate, tweak, organize, and share custom sub-tools.
 
+use std::f32::consts::FRAC_PI_2;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -14,7 +15,7 @@ use crate::curve::BezierCurve;
 use crate::dynamic::DynamicSetting;
 use crate::dynamics::{BrushDynamics, DynamicsCurve};
 use crate::sensor::SensorKind;
-use crate::settings::BrushSettings;
+use crate::settings::{BrushEffect, BrushSettings};
 use crate::smoother::SmoothingMode;
 use crate::tip::{BrushTipKind, PaperGrainKind};
 
@@ -28,6 +29,7 @@ pub enum BrushCategory {
     Airbrush,
     Paint,
     Watercolor,
+    Blend,
     Eraser,
     Custom,
 }
@@ -40,6 +42,7 @@ impl BrushCategory {
             Self::Airbrush => "Airbrush",
             Self::Paint => "Paint",
             Self::Watercolor => "Watercolor",
+            Self::Blend => "Blend",
             Self::Eraser => "Eraser",
             Self::Custom => "Custom",
         }
@@ -90,6 +93,13 @@ impl BrushDefinition {
     }
 }
 
+/// What is stored in place of a built-in brush that the user removed.
+#[derive(Serialize, Deserialize)]
+struct RemovedBrush {
+    id: String,
+    removed: bool,
+}
+
 /// Collection of available brush definitions with disk persistence.
 #[derive(Clone, Debug, Default)]
 pub struct BrushLibrary {
@@ -97,7 +107,7 @@ pub struct BrushLibrary {
 }
 
 impl BrushLibrary {
-    /// Creates a library populated with the 10 built-in illustration sub-tools.
+    /// Creates a library populated with the built-in illustration sub-tools.
     pub fn with_defaults() -> Self {
         Self {
             brushes: default_brushes(),
@@ -164,12 +174,10 @@ impl BrushLibrary {
         self.brushes.len() < before
     }
 
-    /// Loads brush JSON definitions from `dir`.
-    ///
-    /// If `dir` contains no valid `.json` files, seeds it with built-in defaults
-    /// and writes them out so users can inspect and customize them immediately.
+    /// The built-in brushes, with what is stored in `dir`: brushes that take the place of the
+    /// built-in one of the same id or come after them, and which built-in ones were removed.
     pub fn load_from_dir(dir: &Path) -> Self {
-        let mut loaded = Vec::new();
+        let mut library = Self::with_defaults();
         if let Ok(entries) = fs::read_dir(dir) {
             let mut paths: Vec<_> = entries
                 .filter_map(|e| e.ok().map(|e| e.path()))
@@ -178,23 +186,22 @@ impl BrushLibrary {
             paths.sort();
 
             for path in paths {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(def) = serde_json::from_str::<BrushDefinition>(&content) {
-                        loaded.push(def);
-                    }
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                if let Ok(def) = serde_json::from_str::<BrushDefinition>(&content) {
+                    library.add(def);
+                } else if let Ok(gone) = serde_json::from_str::<RemovedBrush>(&content)
+                    && gone.removed
+                {
+                    library.remove(&gone.id);
                 }
             }
         }
 
-        if loaded.is_empty() {
-            let defaults = Self::with_defaults();
-            let _ = defaults.save_to_dir(dir);
-            return defaults;
-        }
-
         // Preserve default ordering for built-in IDs, followed by custom brushes alphabetically
         let default_order: Vec<String> = default_brushes().into_iter().map(|b| b.id).collect();
-        loaded.sort_by(|a, b| {
+        library.brushes.sort_by(|a, b| {
             let ia = default_order.iter().position(|id| id == &a.id);
             let ib = default_order.iter().position(|id| id == &b.id);
             match (ia, ib) {
@@ -205,7 +212,7 @@ impl BrushLibrary {
             }
         });
 
-        Self { brushes: loaded }
+        library
     }
 
     /// Saves all brushes in the library as `<id>.json` inside `dir`.
@@ -226,10 +233,17 @@ impl BrushLibrary {
         Ok(())
     }
 
-    /// Deletes a brush file `<dir>/<id>.json` if present.
+    /// Forgets a stored brush. A built-in one stays removed.
     pub fn delete_brush_file(id: &str, dir: &Path) -> io::Result<()> {
         let path = dir.join(format!("{}.json", sanitize_filename(id)));
-        if path.exists() {
+        if default_brushes().iter().any(|b| b.id == id) {
+            let gone = RemovedBrush {
+                id: id.to_string(),
+                removed: true,
+            };
+            fs::create_dir_all(dir)?;
+            fs::write(path, serde_json::to_string_pretty(&gone)?)?;
+        } else if path.exists() {
             fs::remove_file(path)?;
         }
         Ok(())
@@ -493,6 +507,248 @@ fn default_brushes() -> Vec<BrushDefinition> {
             },
         },
         BrushDefinition {
+            id: "thick-flat".into(),
+            name: "Thick Flat Brush".into(),
+            category: BrushCategory::Paint,
+            icon: "palette".into(),
+            is_eraser: false,
+            tip: BrushTipKind::Textured { id: "flat_hair".into() },
+            grain: PaperGrainKind::Textured { id: "canvas_weave".into() },
+            settings: BrushSettings {
+                radius: 28.0,
+                flow: 0.35,
+                hardness: 0.9,
+                spacing_ratio: 0.04,
+                tip_angle: FRAC_PI_2,
+                grain_depth: 0.15,
+                color_rate: 0.72,
+                dynamics: BrushDynamics {
+                    pressure_size: true,
+                    min_size_ratio: 0.7,
+                    pressure_opacity: true,
+                    min_opacity_ratio: 0.35,
+                    ..Default::default()
+                },
+                smoothing: SmoothingMode::Weighted { factor: 0.25 },
+                ..Default::default()
+            },
+        },
+        BrushDefinition {
+            id: "thick-round".into(),
+            name: "Thick Round Brush".into(),
+            category: BrushCategory::Paint,
+            icon: "palette".into(),
+            is_eraser: false,
+            tip: BrushTipKind::Textured { id: "bristle".into() },
+            grain: PaperGrainKind::Textured { id: "canvas_weave".into() },
+            settings: BrushSettings {
+                radius: 22.0,
+                flow: 0.3,
+                hardness: 0.9,
+                spacing_ratio: 0.05,
+                grain_depth: 0.12,
+                color_rate: 0.6,
+                dynamics: BrushDynamics {
+                    pressure_size: true,
+                    min_size_ratio: 0.4,
+                    pressure_opacity: true,
+                    min_opacity_ratio: 0.4,
+                    ..Default::default()
+                },
+                smoothing: SmoothingMode::Weighted { factor: 0.25 },
+                ..Default::default()
+            },
+        },
+        BrushDefinition {
+            id: "painting-knife".into(),
+            name: "Painting Knife".into(),
+            category: BrushCategory::Paint,
+            icon: "slice".into(),
+            is_eraser: false,
+            tip: BrushTipKind::Textured { id: "knife".into() },
+            grain: PaperGrainKind::None,
+            settings: BrushSettings {
+                radius: 34.0,
+                hardness: 1.0,
+                spacing_ratio: 0.03,
+                tip_angle: FRAC_PI_2,
+                grain_depth: 0.0,
+                color_rate: 0.45,
+                dynamics: BrushDynamics {
+                    pressure_size: true,
+                    min_size_ratio: 0.8,
+                    pressure_opacity: false,
+                    min_opacity_ratio: 1.0,
+                    ..Default::default()
+                },
+                smoothing: SmoothingMode::Weighted { factor: 0.25 },
+                ..Default::default()
+            },
+        },
+        BrushDefinition {
+            id: "watercolor-bleed".into(),
+            name: "Watercolor Bleed".into(),
+            category: BrushCategory::Watercolor,
+            icon: "droplet".into(),
+            is_eraser: false,
+            tip: BrushTipKind::Textured { id: "wet_blot".into() },
+            grain: PaperGrainKind::Textured { id: "watercolor_cold_press".into() },
+            settings: BrushSettings {
+                radius: 34.0,
+                hardness: 0.3,
+                spacing_ratio: 0.09,
+                flow: 0.35,
+                angle_dynamic: Some(DynamicSetting::single(SensorKind::Random, BezierCurve::linear(), 0.0)),
+                grain_depth: 0.2,
+                wet_edge: 0.6,
+                color_rate: 0.6,
+                dynamics: BrushDynamics {
+                    pressure_size: true,
+                    min_size_ratio: 0.55,
+                    pressure_opacity: true,
+                    min_opacity_ratio: 0.3,
+                    ..Default::default()
+                },
+                smoothing: SmoothingMode::Weighted { factor: 0.25 },
+                ..Default::default()
+            },
+        },
+        BrushDefinition {
+            id: "watercolor-wash".into(),
+            name: "Watercolor Flat Wash".into(),
+            category: BrushCategory::Watercolor,
+            icon: "droplet".into(),
+            is_eraser: false,
+            tip: BrushTipKind::Round,
+            grain: PaperGrainKind::Textured { id: "watercolor_cold_press".into() },
+            settings: BrushSettings {
+                radius: 30.0,
+                opacity: 0.7,
+                hardness: 0.7,
+                spacing_ratio: 0.05,
+                grain_depth: 0.15,
+                wet_edge: 0.85,
+                color_rate: 0.9,
+                dynamics: BrushDynamics {
+                    pressure_size: true,
+                    min_size_ratio: 0.75,
+                    pressure_opacity: false,
+                    min_opacity_ratio: 1.0,
+                    ..Default::default()
+                },
+                smoothing: SmoothingMode::Weighted { factor: 0.25 },
+                ..Default::default()
+            },
+        },
+        BrushDefinition {
+            id: "watercolor-dry".into(),
+            name: "Watercolor Dry Brush".into(),
+            category: BrushCategory::Watercolor,
+            icon: "droplet".into(),
+            is_eraser: false,
+            tip: BrushTipKind::Textured { id: "bristle".into() },
+            grain: PaperGrainKind::Textured { id: "watercolor_cold_press".into() },
+            settings: BrushSettings {
+                radius: 24.0,
+                opacity: 0.85,
+                flow: 0.4,
+                hardness: 0.6,
+                spacing_ratio: 0.08,
+                angle_dynamic: Some(DynamicSetting::single(SensorKind::Random, BezierCurve::linear(), 0.0)),
+                grain_scale: 1.3,
+                grain_depth: 0.95,
+                wet_edge: 0.2,
+                dynamics: BrushDynamics {
+                    pressure_size: true,
+                    min_size_ratio: 0.6,
+                    pressure_opacity: true,
+                    min_opacity_ratio: 0.15,
+                    ..Default::default()
+                },
+                smoothing: SmoothingMode::Weighted { factor: 0.25 },
+                ..Default::default()
+            },
+        },
+        BrushDefinition {
+            id: "blend-smear".into(),
+            name: "Fingertip".into(),
+            category: BrushCategory::Blend,
+            icon: "hand-finger".into(),
+            is_eraser: false,
+            tip: BrushTipKind::Round,
+            grain: PaperGrainKind::None,
+            settings: BrushSettings {
+                effect: BrushEffect::Smear,
+                radius: 20.0,
+                flow: 0.9,
+                hardness: 0.35,
+                spacing_ratio: 0.05,
+                grain_depth: 0.0,
+                dynamics: BrushDynamics {
+                    pressure_size: true,
+                    min_size_ratio: 0.6,
+                    pressure_opacity: true,
+                    min_opacity_ratio: 0.4,
+                    ..Default::default()
+                },
+                smoothing: SmoothingMode::Weighted { factor: 0.25 },
+                ..Default::default()
+            },
+        },
+        BrushDefinition {
+            id: "blend-blur".into(),
+            name: "Blur".into(),
+            category: BrushCategory::Blend,
+            icon: "blur".into(),
+            is_eraser: false,
+            tip: BrushTipKind::Gaussian,
+            grain: PaperGrainKind::None,
+            settings: BrushSettings {
+                effect: BrushEffect::Blur,
+                radius: 26.0,
+                flow: 0.9,
+                hardness: 0.0,
+                spacing_ratio: 0.1,
+                grain_depth: 0.0,
+                dynamics: BrushDynamics {
+                    pressure_size: true,
+                    min_size_ratio: 0.6,
+                    pressure_opacity: true,
+                    min_opacity_ratio: 0.2,
+                    ..Default::default()
+                },
+                smoothing: SmoothingMode::Weighted { factor: 0.25 },
+                ..Default::default()
+            },
+        },
+        BrushDefinition {
+            id: "blend-mix".into(),
+            name: "Color Mixer".into(),
+            category: BrushCategory::Blend,
+            icon: "ripple".into(),
+            is_eraser: false,
+            tip: BrushTipKind::Textured { id: "bristle".into() },
+            grain: PaperGrainKind::None,
+            settings: BrushSettings {
+                radius: 24.0,
+                flow: 0.6,
+                hardness: 0.5,
+                spacing_ratio: 0.06,
+                grain_depth: 0.0,
+                smudge_rate: 1.0,
+                color_rate: 0.0,
+                dynamics: BrushDynamics {
+                    pressure_size: true,
+                    min_size_ratio: 0.6,
+                    pressure_opacity: true,
+                    min_opacity_ratio: 0.3,
+                    ..Default::default()
+                },
+                smoothing: SmoothingMode::Weighted { factor: 0.25 },
+                ..Default::default()
+            },
+        },
+        BrushDefinition {
             id: "hard-eraser".into(),
             name: "Hard Eraser".into(),
             category: BrushCategory::Eraser,
@@ -550,9 +806,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_library_has_10_valid_brushes() {
+    fn default_library_has_valid_brushes() {
         let lib = BrushLibrary::with_defaults();
-        assert_eq!(lib.all().len(), 10);
+        let mut ids: Vec<&str> = lib.all().iter().map(|b| b.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), lib.all().len());
         assert!(lib.get("g-pen").is_some());
         assert!(lib.get("hard-eraser").unwrap().is_eraser);
         assert!(lib.get("soft-eraser").unwrap().is_eraser);
@@ -562,11 +821,12 @@ mod tests {
     #[test]
     fn duplicate_and_remove_work_safely() {
         let mut lib = BrushLibrary::with_defaults();
+        let built_in = lib.all().len();
         let copy_id = lib.duplicate("g-pen").expect("duplicate should succeed").id.clone();
         assert_ne!(copy_id, "g-pen");
-        assert_eq!(lib.all().len(), 11);
+        assert_eq!(lib.all().len(), built_in + 1);
         assert!(lib.remove(&copy_id));
-        assert_eq!(lib.all().len(), 10);
+        assert_eq!(lib.all().len(), built_in);
     }
 
     #[test]
@@ -582,14 +842,14 @@ mod tests {
         let dir = std::env::temp_dir().join(unique);
 
         let mut lib = BrushLibrary::load_from_dir(&dir);
-        assert_eq!(lib.all().len(), 10);
+        let built_in = lib.all().len();
 
         let copy_id = lib.duplicate("oil-bristle").unwrap().id.clone();
         lib.get_mut(&copy_id).unwrap().settings.radius = 42.0;
         lib.save_brush(&copy_id, &dir).unwrap();
 
         let reloaded = BrushLibrary::load_from_dir(&dir);
-        assert_eq!(reloaded.all().len(), 11);
+        assert_eq!(reloaded.all().len(), built_in + 1);
         let copy = reloaded.get(&copy_id).expect("custom brush should persist");
         assert!((copy.settings.radius - 42.0).abs() < 1e-4);
         assert_eq!(
@@ -598,6 +858,16 @@ mod tests {
                 id: "flat_bristle".into()
             }
         );
+
+        // A changed built-in brush takes the place of the original, a removed one stays away
+        lib.get_mut("g-pen").unwrap().settings.radius = 3.0;
+        lib.save_brush("g-pen", &dir).unwrap();
+        BrushLibrary::delete_brush_file("pencil", &dir).unwrap();
+        BrushLibrary::delete_brush_file(&copy_id, &dir).unwrap();
+        let reloaded = BrushLibrary::load_from_dir(&dir);
+        assert_eq!(reloaded.all().len(), built_in - 1);
+        assert_eq!(reloaded.all()[0].settings.radius, 3.0);
+        assert!(reloaded.get("pencil").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

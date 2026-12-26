@@ -237,7 +237,6 @@ impl StrokePipeline {
             self.settings.aspect_ratio,
             self.settings.grain_scale,
             self.settings.grain_depth,
-            self.settings.wet_edge,
         )
         .with_textures(self.settings.tip_tex_index, self.settings.grain_tex_index)
     }

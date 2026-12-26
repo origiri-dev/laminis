@@ -6,10 +6,24 @@ use crate::sensor::SensorSnapshot;
 use crate::smoother::SmoothingMode;
 use crate::spacing::SpacingInfo;
 
+/// What a brush does to the layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrushEffect {
+    /// Puts paint down, mixed with what is there as `smudge_rate` and `color_rate` say.
+    #[default]
+    Paint,
+    /// Drags what is there along, like a finger.
+    Smear,
+    /// Softens what is there.
+    Blur,
+}
+
 /// Comprehensive settings defining a brush's behavior and stamp parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrushSettings {
+    pub effect: BrushEffect,
     /// Nominal radius of the brush in canvas pixels.
     pub radius: f32,
     /// Base RGBA color (straight, 0.0 to 1.0).
@@ -27,11 +41,14 @@ pub struct BrushSettings {
     pub tip_mode: f32,
     /// Aspect ratio (1.0 = circular, >1.0 = flat chisel).
     pub aspect_ratio: f32,
+    /// How the tip is turned against the direction of the stroke, in radians. Its long side is
+    /// along the stroke at 0 and across it at a quarter turn, as a flat brush is held.
+    pub tip_angle: f32,
     /// Procedural grain scale.
     pub grain_scale: f32,
     /// Depth / contrast of paper grain tooth in [0.0, 1.0].
     pub grain_depth: f32,
-    /// Watercolor wet-edge fringe darkness in [0.0, 1.0].
+    /// How much the paint of a stroke gathers at its rim as watercolor does, in [0.0, 1.0].
     pub wet_edge: f32,
     /// Whether spacing is uniform circular (true) or follows ellipse aspect/rotation (false).
     pub is_isotropic: bool,
@@ -68,6 +85,7 @@ pub struct BrushSettings {
 impl Default for BrushSettings {
     fn default() -> Self {
         Self {
+            effect: BrushEffect::Paint,
             radius: 16.0,
             color: [0.12, 0.12, 0.15, 1.0], // default dark charcoal
             opacity: 1.0,
@@ -76,6 +94,7 @@ impl Default for BrushSettings {
             spacing_ratio: 0.12,
             tip_mode: 0.0,
             aspect_ratio: 1.0,
+            tip_angle: 0.0,
             grain_scale: 1.0,
             grain_depth: 0.5,
             wet_edge: 0.0,
@@ -98,6 +117,11 @@ impl Default for BrushSettings {
 }
 
 impl BrushSettings {
+    /// Whether the brush puts its own color down, rather than only what is there.
+    pub fn uses_own_color(&self) -> bool {
+        self.effect == BrushEffect::Paint && self.color_rate > 0.0
+    }
+
     /// Computes base step spacing in pixels for isotropic dab generation.
     pub fn spacing_pixels(&self) -> f32 {
         (self.radius * 2.0 * self.spacing_ratio).max(0.5)
@@ -157,6 +181,7 @@ impl BrushSettings {
 
     /// Evaluates effective rotation angle including base angle and dynamic angle modulation.
     pub fn evaluate_angle(&self, base_angle: f32, sensors: &SensorSnapshot) -> f32 {
+        let base_angle = base_angle + self.tip_angle;
         if let Some(ref dyn_ang) = self.angle_dynamic {
             let offset = (dyn_ang.evaluate_ratio(sensors) - 0.5) * std::f32::consts::PI;
             base_angle + offset

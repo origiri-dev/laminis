@@ -567,12 +567,11 @@ fn make_dab(pos: Vec2, settings: &BrushSettings) -> DabInstance {
         radius: settings.radius.max(0.5),
         hardness: settings.hardness,
         color: [r, g, b, a * settings.flow],
-        rotation: 0.0,
+        rotation: settings.tip_angle,
         tip_mode: settings.tip_mode,
         aspect_ratio: settings.aspect_ratio,
         grain_scale: settings.grain_scale,
         grain_depth: settings.grain_depth,
-        wet_edge: settings.wet_edge,
         tip_tex_index: settings.tip_tex_index.map(|i| i as f32).unwrap_or(-1.0),
         grain_tex_index: settings.grain_tex_index.map(|i| i as f32).unwrap_or(-1.0),
     }
@@ -655,7 +654,6 @@ mod tests {
             aspect_ratio: 1.0,
             grain_scale: 1.0,
             grain_depth: 0.0,
-            wet_edge: 0.0,
             tip_tex_index: -1.0,
             grain_tex_index: -1.0,
         };

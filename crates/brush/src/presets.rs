@@ -1,5 +1,5 @@
 use crate::dynamics::{BrushDynamics, DynamicsCurve};
-use crate::settings::BrushSettings;
+use crate::settings::{BrushEffect, BrushSettings};
 use crate::smoother::SmoothingMode;
 
 /// Built-in artistic brush presets inspired by Krita and professional digital illustration.
@@ -42,6 +42,7 @@ impl BrushPreset {
     pub fn create_settings(&self, base_color: [f32; 4], size: f32) -> BrushSettings {
         match self {
             Self::HardRound => BrushSettings {
+                effect: BrushEffect::Paint,
                 radius: size,
                 color: base_color,
                 opacity: 1.0,
@@ -50,6 +51,7 @@ impl BrushPreset {
                 spacing_ratio: 0.08,
                 tip_mode: 0.0,
                 aspect_ratio: 1.0,
+                tip_angle: 0.0,
                 grain_scale: 1.0,
                 grain_depth: 0.0,
                 wet_edge: 0.0,
@@ -78,6 +80,7 @@ impl BrushPreset {
                 ..Default::default()
             },
             Self::SoftAirbrush => BrushSettings {
+                effect: BrushEffect::Paint,
                 radius: size * 1.5,
                 color: base_color,
                 opacity: 1.0,
@@ -86,6 +89,7 @@ impl BrushPreset {
                 spacing_ratio: 0.04,
                 tip_mode: 2.0, // Gaussian Soft
                 aspect_ratio: 1.0,
+                tip_angle: 0.0,
                 grain_scale: 1.0,
                 grain_depth: 0.0,
                 wet_edge: 0.0,
@@ -111,6 +115,7 @@ impl BrushPreset {
                 ..Default::default()
             },
             Self::Pencil => BrushSettings {
+                effect: BrushEffect::Paint,
                 radius: size * 0.85,
                 color: base_color,
                 opacity: 1.0,
@@ -119,6 +124,7 @@ impl BrushPreset {
                 spacing_ratio: 0.08,
                 tip_mode: 1.0, // Pencil Grain
                 aspect_ratio: 1.0,
+                tip_angle: 0.0,
                 grain_scale: 1.5,
                 grain_depth: 0.75,
                 wet_edge: 0.0,
@@ -144,6 +150,7 @@ impl BrushPreset {
                 ..Default::default()
             },
             Self::Calligraphy => BrushSettings {
+                effect: BrushEffect::Paint,
                 radius: size * 1.25,
                 color: base_color,
                 opacity: 1.0,
@@ -152,6 +159,7 @@ impl BrushPreset {
                 spacing_ratio: 0.06,
                 tip_mode: 3.0, // Flat Chisel
                 aspect_ratio: 2.8,
+                tip_angle: 0.0,
                 grain_scale: 1.0,
                 grain_depth: 0.0,
                 wet_edge: 0.0,
@@ -180,6 +188,7 @@ impl BrushPreset {
                 ..Default::default()
             },
             Self::Watercolor => BrushSettings {
+                effect: BrushEffect::Paint,
                 radius: size * 1.3,
                 color: base_color,
                 opacity: 1.0,
@@ -188,6 +197,7 @@ impl BrushPreset {
                 spacing_ratio: 0.08,
                 tip_mode: 0.0,
                 aspect_ratio: 1.0,
+                tip_angle: 0.0,
                 grain_scale: 1.2,
                 grain_depth: 0.4,
                 wet_edge: 0.75, // Pronounced wet edge fringing
@@ -213,6 +223,7 @@ impl BrushPreset {
                 ..Default::default()
             },
             Self::OilSmudge => BrushSettings {
+                effect: BrushEffect::Paint,
                 radius: size * 1.1,
                 color: base_color,
                 opacity: 1.0,
@@ -221,6 +232,7 @@ impl BrushPreset {
                 spacing_ratio: 0.07,
                 tip_mode: 0.0,
                 aspect_ratio: 1.2,
+                tip_angle: 0.0,
                 grain_scale: 1.0,
                 grain_depth: 0.2,
                 wet_edge: 0.0,
@@ -249,6 +261,7 @@ impl BrushPreset {
                 ..Default::default()
             },
             Self::Eraser => BrushSettings {
+                effect: BrushEffect::Paint,
                 radius: size * 1.5,
                 color: [1.0, 1.0, 1.0, 1.0],
                 opacity: 1.0,
@@ -257,6 +270,7 @@ impl BrushPreset {
                 spacing_ratio: 0.09,
                 tip_mode: 0.0,
                 aspect_ratio: 1.0,
+                tip_angle: 0.0,
                 grain_scale: 1.0,
                 grain_depth: 0.0,
                 wet_edge: 0.0,

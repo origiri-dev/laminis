@@ -191,7 +191,7 @@ mod tests {
     }
 
     fn dab(color: [f32; 4]) -> DabInstance {
-        DabInstance::new([50.0, 50.0], 10.0, 0.8, color, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+        DabInstance::new([50.0, 50.0], 10.0, 0.8, color, 0.0, 0.0, 1.0, 1.0, 0.0)
     }
 
     fn blend(engine: &mut ColorSmudgeEngine, dab: &mut DabInstance, smudge: f32, color: f32) {

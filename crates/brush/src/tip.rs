@@ -224,6 +224,9 @@ pub fn builtin_tip_textures() -> Vec<GrayscaleTexture> {
         generate_chalk_tip(),
         generate_flat_bristle_tip(),
         generate_splatter_tip(),
+        generate_knife_tip(),
+        generate_wet_blot_tip(),
+        generate_flat_hair_tip(),
     ]
 }
 
@@ -359,6 +362,68 @@ fn generate_splatter_tip() -> GrayscaleTexture {
     GrayscaleTexture::from_luma8("splatter", "Ink Splatter", n, n, alpha)
 }
 
+/// 5. Painting knife: a thin straight blade that leaves streaks where the paint is thin on it
+fn generate_knife_tip() -> GrayscaleTexture {
+    let n = TIP_TEX_SIZE;
+    let mut alpha = vec![0u8; (n * n) as usize];
+    for y in 0..n {
+        let v = (y as f32 + 0.5) / n as f32;
+        let ny = v * 2.0 - 1.0;
+        for x in 0..n {
+            let u = (x as f32 + 0.5) / n as f32;
+            let nx = u * 2.0 - 1.0;
+            let blade = (1.0 - smoothstep(0.93, 0.98, nx.abs()))
+                * (1.0 - smoothstep(0.2, 0.26, ny.abs()));
+            // The same along the whole width of the blade, so that it streaks
+            let load = tileable_fbm(u, 0.5, 14, 3, 811);
+            let val = blade * smoothstep(0.24, 0.46, load);
+            alpha[(y * n + x) as usize] = (val * 255.0 + 0.5) as u8;
+        }
+    }
+    GrayscaleTexture::from_luma8("knife", "Painting Knife", n, n, alpha)
+}
+
+/// 6. Wet blot: soft paint with an uneven outline, as it runs into wet paper
+fn generate_wet_blot_tip() -> GrayscaleTexture {
+    let n = TIP_TEX_SIZE;
+    let mut alpha = vec![0u8; (n * n) as usize];
+    for y in 0..n {
+        let v = (y as f32 + 0.5) / n as f32;
+        let ny = v * 2.0 - 1.0;
+        for x in 0..n {
+            let u = (x as f32 + 0.5) / n as f32;
+            let nx = u * 2.0 - 1.0;
+            let r = (nx * nx + ny * ny).sqrt();
+            let outline = 0.55 + 0.45 * tileable_fbm(u, v, 5, 4, 907);
+            let val = 1.0 - smoothstep(0.35, 1.0, r / outline.max(0.1));
+            alpha[(y * n + x) as usize] = (val * 255.0 + 0.5) as u8;
+        }
+    }
+    GrayscaleTexture::from_luma8("wet_blot", "Wet Blot", n, n, alpha)
+}
+
+/// 7. Flat hair: a wide brush whose tufts are uneven, wide enough to show in small sizes
+fn generate_flat_hair_tip() -> GrayscaleTexture {
+    let n = TIP_TEX_SIZE;
+    let mut alpha = vec![0u8; (n * n) as usize];
+    for y in 0..n {
+        let v = (y as f32 + 0.5) / n as f32;
+        let ny = v * 2.0 - 1.0;
+        for x in 0..n {
+            let u = (x as f32 + 0.5) / n as f32;
+            let nx = u * 2.0 - 1.0;
+            let tuft = tileable_fbm(u, 0.25, 11, 2, 1013);
+            // Tufts end unevenly
+            let length = 0.3 + 0.22 * tileable_fbm(u, 0.75, 16, 2, 1061);
+            let val = (1.0 - smoothstep(0.86, 0.98, nx.abs()))
+                * (1.0 - smoothstep(length - 0.12, length, ny.abs()))
+                * (0.12 + 0.88 * smoothstep(0.25, 0.7, tuft));
+            alpha[(y * n + x) as usize] = (val * 255.0 + 0.5) as u8;
+        }
+    }
+    GrayscaleTexture::from_luma8("flat_hair", "Flat Hair", n, n, alpha)
+}
+
 /// Paper Grain 1: Sketchbook paper tooth (high-frequency fine tooth for pencil/charcoal)
 fn generate_sketch_tooth_grain() -> GrayscaleTexture {
     let n = GRAIN_TEX_SIZE;
@@ -428,7 +493,7 @@ mod tests {
     #[test]
     fn builtin_textures_have_valid_dimensions_and_nonempty_alpha() {
         let tips = builtin_tip_textures();
-        assert_eq!(tips.len(), 4);
+        assert_eq!(tips.len(), 7);
         for t in &tips {
             assert_eq!(t.width, TIP_TEX_SIZE);
             assert_eq!(t.height, TIP_TEX_SIZE);

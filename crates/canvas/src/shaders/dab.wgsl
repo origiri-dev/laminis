@@ -16,7 +16,7 @@ struct TileDabUniforms {
 
 struct VertexInput {
     @builtin(vertex_index) vertex_index: u32,
-    // Instance attributes (64 bytes)
+    // Instance attributes (60 bytes)
     @location(0) inst_pos: vec2<f32>,
     @location(1) inst_radius: f32,
     @location(2) inst_hardness: f32,
@@ -26,9 +26,8 @@ struct VertexInput {
     @location(6) inst_aspect_ratio: f32,
     @location(7) inst_grain_scale: f32,
     @location(8) inst_grain_depth: f32,
-    @location(9) inst_wet_edge: f32,
-    @location(10) inst_tip_tex_index: f32,
-    @location(11) inst_grain_tex_index: f32,
+    @location(9) inst_tip_tex_index: f32,
+    @location(10) inst_grain_tex_index: f32,
 };
 
 struct VertexOutput {
@@ -41,9 +40,8 @@ struct VertexOutput {
     @location(5) @interpolate(flat) grain_scale: f32,
     @location(6) world_pixel: vec2<f32>,
     @location(7) @interpolate(flat) grain_depth: f32,
-    @location(8) @interpolate(flat) wet_edge: f32,
-    @location(9) @interpolate(flat) tip_tex_index: f32,
-    @location(10) @interpolate(flat) grain_tex_index: f32,
+    @location(8) @interpolate(flat) tip_tex_index: f32,
+    @location(9) @interpolate(flat) grain_tex_index: f32,
 };
 
 @vertex
@@ -85,7 +83,6 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.grain_scale = in.inst_grain_scale;
     out.world_pixel = pixel_pos;
     out.grain_depth = in.inst_grain_depth;
-    out.wet_edge = in.inst_wet_edge;
     out.tip_tex_index = in.inst_tip_tex_index;
     out.grain_tex_index = in.inst_grain_tex_index;
     return out;
@@ -105,10 +102,11 @@ fn paper_tooth(coord: vec2<f32>, scale: f32) -> f32 {
     return n1 * 0.5 + n2 * 0.35 + n3 * 0.15;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+// How much of the dab there is at a pixel: its tip, the paper's grain and the
+// selection.
+fn dab_mask(in: VertexOutput) -> f32 {
     let dist = length(in.uv);
-    // Evaluate all texture samples uniformly before any conditional discard
+    // Every texture is sampled before anything depends on the pixel
     let tip_uv = in.uv * 0.5 + vec2<f32>(0.5, 0.5);
     let tip_layer = max(i32(round(in.tip_tex_index)), 0);
     let sampled_tip = textureSample(t_tips, s_tip, tip_uv, tip_layer).r;
@@ -126,7 +124,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         alpha = pow(clamp(sampled_tip, 0.0, 1.0), gamma);
     } else {
         if (dist > 1.0) {
-            discard;
+            return 0.0;
         }
         if (in.tip_mode > 1.5 && in.tip_mode < 2.5) {
             alpha = exp(-3.0 * dist * dist);
@@ -134,12 +132,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let edge = clamp(in.hardness * 0.999, 0.0, 0.999);
             alpha = 1.0 - smoothstep(edge, 1.0, dist);
         }
-    }
-
-    if (in.wet_edge > 0.01) {
-        let edge_factor = pow(min(dist, 1.0), 2.5);
-        let fringe = 1.0 + in.wet_edge * 2.2 * edge_factor;
-        alpha *= fringe;
     }
 
     if (in.grain_depth > 0.01) {
@@ -159,10 +151,69 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         alpha *= sampled_sel;
     }
 
-    let final_alpha = clamp(in.color.a * alpha, 0.0, 1.0);
+    return alpha;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let final_alpha = clamp(in.color.a * dab_mask(in), 0.0, 1.0);
     if (final_alpha <= 1e-5) {
         discard;
     }
 
     return vec4<f32>(from_srgb(in.color.rgb) * final_alpha, final_alpha);
+}
+
+// Smear and blur: what is on the layer around the dab, on working values.
+struct RetouchUniforms {
+    patch_origin: vec2<f32>,
+    patch_extent: vec2<f32>,
+    offset: vec2<f32>, // where a smear gets its pixels from, seen from the dab
+    blur_radius: f32,  // 0 for a smear
+    alpha_lock: f32,
+};
+
+@group(1) @binding(0) var<uniform> u_retouch: RetouchUniforms;
+@group(1) @binding(1) var t_patch: texture_2d<f32>;
+@group(1) @binding(2) var s_patch: sampler;
+
+// Beyond the edge of the canvas, the pixels at its edge go on.
+fn patch_at(p: vec2<f32>) -> vec4<f32> {
+    let inside = clamp(p, vec2<f32>(0.5), max(u_retouch.patch_extent - 0.5, vec2<f32>(0.5)));
+    return textureSampleLevel(t_patch, s_patch, inside / vec2<f32>(textureDimensions(t_patch)), 0.0);
+}
+
+fn blurred(p: vec2<f32>) -> vec4<f32> {
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var y = -3; y <= 3; y++) {
+        for (var x = -3; x <= 3; x++) {
+            let step = vec2<f32>(f32(x), f32(y)) / 3.0;
+            let weight = exp(-2.0 * dot(step, step));
+            sum += patch_at(p + step * u_retouch.blur_radius) * weight;
+            total += weight;
+        }
+    }
+    return sum / total;
+}
+
+@fragment
+fn fs_retouch(in: VertexOutput) -> @location(0) vec4<f32> {
+    let amount = clamp(in.color.a * dab_mask(in), 0.0, 1.0);
+    let p = in.world_pixel - u_retouch.patch_origin;
+    let below = textureLoad(t_patch, vec2<i32>(floor(p)), 0);
+    var moved: vec4<f32>;
+    if (u_retouch.blur_radius > 0.0) {
+        moved = blurred(p);
+    } else {
+        moved = patch_at(p + u_retouch.offset);
+    }
+    if (u_retouch.alpha_lock > 0.5) {
+        // Only the color changes, and nothing has none to give
+        if (moved.a <= 1e-4) {
+            return below;
+        }
+        moved *= below.a / moved.a;
+    }
+    return mix(below, moved, amount);
 }

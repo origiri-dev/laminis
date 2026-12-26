@@ -1,14 +1,15 @@
 // Shader-based layer blending for 256x256 tiles, on working values (`color.wgsl`, `blend.wgsl`).
 // Supports 14 W3C Compositing & Blending modes, live stroke preview (Normal / Erase /
-// Alpha Lock Source-Atop), and GPU clipping masks (`t_clip_mask`).
+// Alpha Lock Source-Atop, `stroke.wgsl`), and GPU clipping masks (`t_clip_mask`).
 
 struct TileBlendUniforms {
     opacity: f32,
     blend_mode: u32,
-    scratch_mode: u32, // 0 = none, 1 = normal, 2 = erase, 3 = normal + alpha_lock
+    scratch_mode: u32, // 0 = none, 1 = normal, 2 = erase, 3 = normal + alpha_lock, 4 = in place of the layer
     flags: u32,        // bit 0: has_clip_mask, bit 1: solid_src
     solid_color: vec4<f32>,
-    scratch_opacity: f32, // of the whole live stroke
+    scratch_opacity: f32,  // of the whole live stroke
+    scratch_wet_edge: f32, // of the whole live stroke
 };
 
 @group(0) @binding(0) var<uniform> u_blend: TileBlendUniforms;
@@ -43,7 +44,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if ((u_blend.flags & 2u) != 0u) {
         src = u_blend.solid_color;
     }
-    let sc = textureSample(t_scratch, s_tile, in.uv) * u_blend.scratch_opacity;
+    let sc = stroke_paint(
+        textureSample(t_scratch, s_tile, in.uv),
+        u_blend.scratch_opacity,
+        u_blend.scratch_wet_edge,
+    );
     let clip_sample = textureSample(t_clip_mask, s_tile, in.uv);
 
     if (u_blend.scratch_mode == 1u) {
@@ -57,6 +62,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let base_a = clamp(src.a, 0.0, 1.0);
         let sc_a = clamp(sc.a, 0.0, 1.0);
         src = vec4<f32>(sc.rgb * base_a + src.rgb * (1.0 - sc_a), base_a);
+    } else if (u_blend.scratch_mode == 4u) {
+        // Smeared or blurred pixels in place of the layer's
+        src = sc + src * (1.0 - u_blend.scratch_opacity);
     }
 
     // Premultiplied opacity scaling

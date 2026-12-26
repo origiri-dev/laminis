@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use glam::Vec2;
-use laminis_brush::{BrushSettings, DabInstance};
+use laminis_brush::{BrushEffect, BrushSettings, DabInstance};
 use laminis_color::{BlendMode, PixelFormat, over};
 
 use crate::composite_pipeline::{CanvasBackground, CompositePipeline, CursorOverlay};
@@ -18,7 +18,8 @@ use crate::history::{HistoryApplied, HistoryManager, LayerOrder, TileChange};
 use crate::layer::{
     Layer, LayerMetadata, effective_opacity, effective_visibility, is_effectively_locked,
 };
-use crate::scratch::{ScratchBuffer, StrokeBlendMode};
+use crate::retouch::{RetouchDab, RetouchTiles, dab_reach};
+use crate::scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
 use crate::selection::{SelectionMask, SelectionMode};
 use crate::smudge::ColorSmudgeEngine;
 use crate::tile::{
@@ -68,6 +69,8 @@ pub struct Canvas {
     dirty_tiles: HashSet<TileCoord>,
     /// Tiles touched by the active in-flight stroke (for invalidation on cancel/commit).
     active_stroke_tiles: HashSet<TileCoord>,
+    /// Where the last dab of a smear was, on each side of the symmetry ruler.
+    smear_from: Vec<Vec2>,
 }
 
 impl Canvas {
@@ -119,6 +122,7 @@ impl Canvas {
             composite_tiles: SparseTileGrid::new(),
             dirty_tiles: HashSet::new(),
             active_stroke_tiles: HashSet::new(),
+            smear_from: Vec::new(),
         }
     }
 
@@ -654,12 +658,108 @@ impl Canvas {
         self.layers.iter().map(|l| l.metadata()).collect()
     }
 
-    /// Starts a stroke that paints or erases. `opacity` is how much of it reaches the layer as a
-    /// whole: dabs over each other never exceed it.
-    pub fn begin_stroke(&mut self, mode: StrokeBlendMode, opacity: f32) {
-        self.scratch.mode = mode;
-        self.scratch.opacity = opacity.clamp(0.0, 1.0);
+    /// Starts a stroke.
+    pub fn begin_stroke(&mut self, style: StrokeStyle) {
+        self.scratch.style = style;
         self.smudge_engine.clear();
+        self.smear_from.clear();
+    }
+
+    /// Renders incoming dabs of a stroke of `brush`, whatever its effect. A stroke that erases
+    /// only takes away.
+    pub fn render_brush(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dabs: &[DabInstance],
+        brush: &BrushSettings,
+    ) {
+        match self.scratch.style.mode {
+            StrokeBlendMode::Erase => self.render_dabs(device, queue, encoder, dabs),
+            StrokeBlendMode::Retouch => {
+                self.render_retouch(device, queue, encoder, dabs, brush.effect);
+            }
+            StrokeBlendMode::Normal => {
+                let (smudge_rate, color_rate) = (brush.smudge_rate, brush.color_rate);
+                self.render_dabs_with_smudge(
+                    device, queue, encoder, dabs, smudge_rate, color_rate,
+                );
+            }
+        }
+    }
+
+    /// Smears or blurs the active layer under incoming dabs.
+    fn render_retouch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dabs: &[DabInstance],
+        effect: BrushEffect,
+    ) {
+        if dabs.is_empty() || !self.can_paint_active_layer() {
+            return;
+        }
+        self.hydrate_layer(self.active_layer_idx, device, queue);
+
+        let mut retouches = Vec::with_capacity(dabs.len());
+        for dab in dabs {
+            for (side, dab) in self
+                .with_symmetry(std::slice::from_ref(dab))
+                .into_iter()
+                .enumerate()
+            {
+                let at = Vec2::from(dab.position);
+                if side == self.smear_from.len() {
+                    self.smear_from.push(at);
+                }
+                let from = std::mem::replace(&mut self.smear_from[side], at);
+                retouches.push(RetouchDab { dab, from });
+            }
+        }
+
+        // The stroke's tiles start as the layer's
+        let stamps: Vec<DabInstance> = retouches.iter().map(|r| r.dab).collect();
+        let coords = self.dab_tiles(&stamps);
+        for &coord in &coords {
+            if self.scratch.tiles.contains(coord) {
+                continue;
+            }
+            let layer_tile = self.layers[self.active_layer_idx].tiles.get(coord).cloned();
+            let tile =
+                self.scratch
+                    .tiles
+                    .make_writable(coord, device, encoder, &mut self.tile_pool);
+            if let Some(layer_tile) = layer_tile {
+                encoder.copy_texture_to_texture(
+                    layer_tile.texture.as_image_copy(),
+                    tile.texture.as_image_copy(),
+                    layer_tile.texture.size(),
+                );
+            }
+        }
+        self.active_stroke_tiles.extend(&coords);
+        self.dirty_tiles.extend(&coords);
+
+        let layer = &self.layers[self.active_layer_idx];
+        let targets: Vec<(TileCoord, &TileTexture)> = coords
+            .iter()
+            .filter_map(|&c| self.scratch.tiles.get(c).map(|t| (c, t.as_ref())))
+            .collect();
+        self.dab_pipeline.retouch_tiles(
+            device,
+            encoder,
+            &RetouchTiles {
+                scratch: &self.scratch.tiles,
+                layer: &layer.tiles,
+                targets: &targets,
+            },
+            &retouches,
+            effect,
+            layer.alpha_lock,
+            (self.width, self.height),
+        );
     }
 
     /// Renders incoming stroke dabs into the affected sparse scratch tiles.
@@ -686,7 +786,7 @@ impl Canvas {
         let touched: HashSet<TileCoord> = dabs
             .iter()
             .flat_map(|dab| {
-                let max_r = dab.radius * dab.aspect_ratio.max(1.0) + 2.0;
+                let max_r = dab_reach(dab);
                 let [x, y] = dab.position;
                 tiles_for_rect(
                     x - max_r,
@@ -756,7 +856,7 @@ impl Canvas {
         smudge_rate: f32,
         color_rate: f32,
     ) {
-        if self.scratch.mode == StrokeBlendMode::Erase || (smudge_rate <= 0.0 && color_rate >= 1.0)
+        if self.scratch.style.mode == StrokeBlendMode::Erase || (smudge_rate <= 0.0 && color_rate >= 1.0)
         {
             self.render_dabs(device, queue, encoder, dabs);
             return;
@@ -834,8 +934,8 @@ impl Canvas {
         let mut coords: Vec<TileCoord> = self.active_stroke_tiles.drain().collect();
         coords.sort_unstable();
 
-        let mode = self.scratch.mode;
-        let opacity = self.scratch.opacity;
+        let style = self.scratch.style;
+        let mode = style.mode;
         let alpha_lock = self.layers[self.active_layer_idx].alpha_lock;
         if (alpha_lock && mode == StrokeBlendMode::Erase) || !self.can_paint_active_layer() {
             self.scratch.clear(&mut self.tile_pool);
@@ -872,9 +972,8 @@ impl Canvas {
                 encoder,
                 scratch_tile.as_ref(),
                 layer_tile.as_ref(),
-                mode,
+                style,
                 alpha_lock,
-                opacity,
             );
             self.dirty_tiles.insert(coord);
         }
@@ -2157,12 +2256,9 @@ impl Canvas {
             if dabs.is_empty() {
                 return false;
             }
-            let mode = if erase {
-                StrokeBlendMode::Erase
-            } else {
-                StrokeBlendMode::Normal
-            };
-            self.begin_stroke(mode, s.opacity);
+            // A shape is painted, whatever the brush does
+            s.effect = BrushEffect::Paint;
+            self.begin_stroke(StrokeStyle::of(&s, erase));
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Raster Shape Outline Encoder"),
             });

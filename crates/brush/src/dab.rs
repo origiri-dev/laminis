@@ -1,4 +1,4 @@
-/// A single stamped dab instance, formatted for GPU instanced rendering (64 bytes, 16-byte aligned).
+/// A single stamped dab instance, formatted for GPU instanced rendering (60 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DabInstance {
@@ -21,8 +21,6 @@ pub struct DabInstance {
     pub grain_scale: f32,
     /// Paper tooth grain depth / contrast in `[0.0, 1.0]`.
     pub grain_depth: f32,
-    /// Watercolor wet-edge fringe darkness in `[0.0, 1.0]`.
-    pub wet_edge: f32,
     /// Layer index into the GPU brush tip `Texture2DArray`, or `-1.0` for procedural SDF.
     pub tip_tex_index: f32,
     /// Layer index into the GPU paper grain `Texture2DArray`, or `-1.0` for procedural grain.
@@ -41,7 +39,6 @@ impl DabInstance {
         aspect_ratio: f32,
         grain_scale: f32,
         grain_depth: f32,
-        wet_edge: f32,
     ) -> Self {
         Self {
             position,
@@ -53,7 +50,6 @@ impl DabInstance {
             aspect_ratio,
             grain_scale,
             grain_depth,
-            wet_edge,
             tip_tex_index: -1.0,
             grain_tex_index: -1.0,
         }

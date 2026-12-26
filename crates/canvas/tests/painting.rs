@@ -2,9 +2,12 @@
 //! Skipped without a GPU adapter.
 
 use glam::Vec2;
-use laminis_brush::DabInstance;
+use laminis_brush::{
+    BrushEffect, BrushLibrary, BrushSettings, DabInstance, builtin_grain_textures,
+    builtin_tip_textures,
+};
 use laminis_canvas::{
-    Canvas, FillSettings, PixelFormat, StrokeBlendMode, TILE_SIZE, TileCoord, TileSlot,
+    BrushPreviewer, Canvas, FillSettings, PixelFormat, StrokeStyle, TILE_SIZE, TileCoord, TileSlot,
 };
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
@@ -59,8 +62,11 @@ impl Doc {
         color_rate: f32,
         opacity: f32,
     ) {
-        let dab = DabInstance::new([AT, AT], 20.0, 1.0, color, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0);
-        self.canvas.begin_stroke(StrokeBlendMode::Normal, opacity);
+        let dab = DabInstance::new([AT, AT], 20.0, 1.0, color, 0.0, 0.0, 1.0, 1.0, 0.0);
+        self.canvas.begin_stroke(StrokeStyle {
+            opacity,
+            ..Default::default()
+        });
         for _ in 0..dabs {
             self.canvas.render_dabs_with_smudge(
                 &self.device,
@@ -95,6 +101,49 @@ impl Doc {
         let got = self.color(layer);
         let near = got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.02);
         assert!(near, "{:?}: {got:?} is not {want:?}", self.canvas.pixel_format());
+    }
+
+    /// The straight sRGB pixels of the first layer along the row through the strokes.
+    fn row(&self) -> Vec<[f32; 4]> {
+        let pixels = self.canvas.read_layer_pixels(0, &self.device, &self.queue);
+        let width = (TILE_SIZE * 2 * 4) as usize;
+        pixels[width * AT as usize..][..width]
+            .chunks_exact(4)
+            .map(|p| std::array::from_fn(|c| f32::from(p[c]) / 255.0))
+            .collect()
+    }
+
+    /// Red on the left half, blue on the right one.
+    fn halves(&mut self) {
+        let size = TILE_SIZE * 2;
+        let pixels: Vec<u8> = (0..size * size)
+            .flat_map(|n| {
+                if n % size < TILE_SIZE {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            })
+            .collect();
+        self.canvas.write_layer_pixels(0, &self.device, &self.queue, &pixels);
+    }
+
+    /// A stroke of `brush` with a hard round tip from one x to another, in one or many batches.
+    fn drag(&mut self, brush: &BrushSettings, from: f32, to: f32, batch: usize) {
+        let steps = 40;
+        let dabs: Vec<DabInstance> = (0..=steps)
+            .map(|n| {
+                let x = from + (to - from) * n as f32 / steps as f32;
+                DabInstance::new([x, AT], 20.0, 1.0, RED, 0.0, 0.0, 1.0, 1.0, 0.0)
+            })
+            .collect();
+        self.canvas.begin_stroke(StrokeStyle::of(brush, false));
+        self.submit(|doc, encoder| {
+            for dabs in dabs.chunks(batch) {
+                doc.canvas.render_brush(&doc.device, &doc.queue, encoder, dabs, brush);
+            }
+            doc.canvas.commit_stroke(&doc.device, encoder);
+        });
     }
 
     fn names(&self) -> Vec<&str> {
@@ -171,8 +220,12 @@ fn the_live_stroke_looks_as_it_will_be() {
         let mut seen = Vec::new();
         for commit in [false, true] {
             if !commit {
-                let dab = DabInstance::new([AT, AT], 20.0, 1.0, RED, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0);
-                doc.canvas.begin_stroke(StrokeBlendMode::Normal, 0.4);
+                let dab = DabInstance::new([AT, AT], 20.0, 1.0, RED, 0.0, 0.0, 1.0, 1.0, 0.0);
+                doc.canvas.begin_stroke(StrokeStyle {
+                    opacity: 0.4,
+                    wet_edge: 0.5,
+                    ..Default::default()
+                });
                 doc.submit(|doc, encoder| {
                     let (device, queue) = (&doc.device, &doc.queue);
                     doc.canvas.render_dabs(device, queue, encoder, &[dab]);
@@ -297,4 +350,137 @@ fn moving_copying_and_merging_layers_is_one_step_each() {
             d.assert_color(2, GREEN);
         },
     );
+}
+
+fn assert_near(got: [f32; 4], want: [f32; 4], what: &str) {
+    let near = got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.03);
+    assert!(near, "{what}: {got:?} is not {want:?}");
+}
+
+#[test]
+fn a_finger_drags_the_paint_across_tiles() {
+    let smear = BrushSettings {
+        effect: BrushEffect::Smear,
+        ..Default::default()
+    };
+    for mut doc in Doc::all() {
+        let mut rows = Vec::new();
+        for batch in [1, 7, 100] {
+            doc.halves();
+            // On the edge of the tiles, from red into blue
+            doc.drag(&smear, AT - 40.0, AT + 40.0, batch);
+            rows.push(doc.row());
+            let row = doc.row();
+            assert_near(row[AT as usize + 40], RED, "dragged");
+            assert_near(row[AT as usize + 70], BLUE, "beyond the stroke");
+            assert!(doc.canvas.undo());
+            assert_near(doc.row()[AT as usize + 40], BLUE, "undone");
+        }
+        for row in &rows[1..] {
+            for (got, want) in row.iter().zip(&rows[0]) {
+                assert_near(*got, *want, "in batches");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blur_softens_an_edge_without_a_seam() {
+    let blur = BrushSettings {
+        effect: BrushEffect::Blur,
+        ..Default::default()
+    };
+    for mut doc in Doc::all() {
+        doc.halves();
+        doc.drag(&blur, AT, AT, 100);
+        let row = doc.row();
+        let at = AT as usize;
+        for x in at - 12..at + 12 {
+            let (here, next) = (row[x], row[x + 1]);
+            assert!(here[0] >= next[0] - 0.01 && here[2] <= next[2] + 0.01, "{x}: {here:?} {next:?}");
+            assert!((here[0] - next[0]).abs() < 0.2, "a seam at {x}: {here:?} {next:?}");
+            assert!((here[3] - 1.0).abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn an_alpha_locked_layer_keeps_its_outline() {
+    for effect in [BrushEffect::Smear, BrushEffect::Blur] {
+        for mut doc in Doc::all() {
+            doc.paint(GREEN);
+            let before = doc.row();
+            doc.canvas.toggle_layer_alpha_lock(0);
+            let brush = BrushSettings {
+                effect,
+                ..Default::default()
+            };
+            doc.drag(&brush, AT, AT + 30.0, 100);
+            for (got, want) in doc.row().iter().zip(before) {
+                assert!((got[3] - want[3]).abs() < 0.01);
+            }
+        }
+    }
+}
+
+#[test]
+fn watercolor_settles_at_the_rim_of_the_whole_stroke() {
+    let wet = BrushSettings {
+        wet_edge: 1.0,
+        ..Default::default()
+    };
+    for mut doc in Doc::all() {
+        // Soft dabs over each other
+        let dabs: Vec<DabInstance> = (0..=60)
+            .map(|n| {
+                let x = AT - 90.0 + 3.0 * n as f32;
+                DabInstance::new([x, AT], 30.0, 0.3, BLUE, 0.0, 0.0, 1.0, 1.0, 0.0)
+            })
+            .collect();
+        doc.canvas.begin_stroke(StrokeStyle::of(&wet, false));
+        doc.submit(|doc, encoder| {
+            let (device, queue) = (&doc.device, &doc.queue);
+            doc.canvas.render_brush(device, queue, encoder, &dabs, &wet);
+            doc.canvas.commit_stroke(device, encoder);
+        });
+        let alpha: Vec<f32> = doc.row().iter().map(|p| p[3]).collect();
+        let at = AT as usize;
+        let inside = &alpha[at - 70..at + 70];
+        assert!(inside.iter().all(|a| (a - 0.4).abs() < 0.03), "{inside:?}");
+        let rim = alpha[at + 90..at + 122].iter().fold(0.0, |max: f32, a| max.max(*a));
+        assert!(rim > 0.8, "{rim}");
+    }
+}
+
+/// `LAMINIS_TEST_PICTURES` names a file to save every preview in, one below the other on white,
+/// as a PPM.
+#[test]
+fn every_brush_has_a_preview() {
+    let Some(doc) = Doc::new(PixelFormat::default()) else {
+        return;
+    };
+    let (device, queue) = (&doc.device, &doc.queue);
+    let (tips, grains) = (builtin_tip_textures(), builtin_grain_textures());
+    let (width, height) = (360, 48);
+    let mut previewer = BrushPreviewer::new(device, queue, width, height, &tips, &grains);
+    let library = BrushLibrary::with_defaults();
+    let mut picture = Vec::new();
+    for brush in library.all() {
+        let pixels = previewer.render(device, queue, brush, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(pixels.len(), (width * height * 4) as usize);
+        let painted = pixels.chunks_exact(4).filter(|p| p[3] > 40).count();
+        assert!(painted > 200, "{}: {painted}", brush.id);
+        // The same again: nothing is left of the one before
+        assert!(pixels == previewer.render(device, queue, brush, [0.0, 0.0, 0.0, 1.0]));
+        for p in pixels.chunks_exact(4) {
+            let a = u32::from(p[3]);
+            picture.extend([p[0], p[1], p[2]].map(|c| ((u32::from(c) * a + 255 * (255 - a)) / 255) as u8));
+        }
+    }
+    if let Ok(path) = std::env::var("LAMINIS_TEST_PICTURES") {
+        let rows = height as usize * library.all().len();
+        let mut ppm = format!("P6\n{width} {rows}\n255\n").into_bytes();
+        ppm.extend(picture);
+        std::fs::write(path, ppm).unwrap();
+    }
 }

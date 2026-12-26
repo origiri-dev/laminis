@@ -18,6 +18,8 @@ pub mod flood_fill;
 pub mod guides;
 pub mod history;
 pub mod layer;
+pub mod preview;
+mod retouch;
 pub mod scratch;
 pub mod selection;
 pub mod smudge;
@@ -38,7 +40,8 @@ pub use guides::{
 pub use history::HistoryManager;
 pub use laminis_color::{BlendMode, BlendSpace, PixelFormat, Precision};
 pub use layer::{Layer, LayerKind, LayerMetadata};
-pub use scratch::{ScratchBuffer, StrokeBlendMode};
+pub use preview::BrushPreviewer;
+pub use scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
 pub use selection::{SelectionMask, SelectionMode};
 pub use smudge::ColorSmudgeEngine;
 pub use tile::{

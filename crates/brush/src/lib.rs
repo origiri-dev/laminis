@@ -33,7 +33,7 @@ pub use library::{BrushCategory, BrushDefinition, BrushLibrary};
 pub use pipeline::StrokePipeline;
 pub use presets::BrushPreset;
 pub use sensor::{SensorKind, SensorSnapshot, SensorTracker};
-pub use settings::BrushSettings;
+pub use settings::{BrushEffect, BrushSettings};
 pub use smoother::{SmoothingMode, StrokeSmoother};
 pub use spacing::{SpacingAccumulator, SpacingInfo};
 pub use spline::{SampledDabPoint, SplineInterpolator, SplineSubStep};

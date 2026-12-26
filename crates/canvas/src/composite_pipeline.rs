@@ -11,7 +11,7 @@ use crate::guides::CanvasGuides;
 use crate::layer::{
     Layer, effective_opacity, effective_visibility, find_clip_base_index,
 };
-use crate::scratch::{ScratchBuffer, StrokeBlendMode};
+use crate::scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
 use crate::tile::{
     TILE_SIZE, TileCoord, TileSlot, TileTexture, blend_constant, texture_format,
 };
@@ -80,14 +80,16 @@ struct TileBlendUniforms {
     flags: u32,
     solid_color: [f32; 4],
     scratch_opacity: f32,
-    _pad: [f32; 3],
+    scratch_wet_edge: f32,
+    _pad: [f32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CommitUniforms {
     opacity: f32,
-    _pad: [f32; 3],
+    wet_edge: f32,
+    _pad: [f32; 2],
 }
 
 #[repr(C)]
@@ -175,6 +177,7 @@ pub struct CompositePipeline {
     commit_normal_pipeline: wgpu::RenderPipeline,
     commit_erase_pipeline: wgpu::RenderPipeline,
     commit_alpha_lock_pipeline: wgpu::RenderPipeline,
+    commit_retouch_pipeline: wgpu::RenderPipeline,
     commit_bgl: wgpu::BindGroupLayout,
 
     // 3. Display presentation (background + visible tiles + cursor)
@@ -248,7 +251,13 @@ impl CompositePipeline {
         let blend_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Tile Blend Shader"),
             source: wgpu::ShaderSource::Wgsl(
-                [BLEND_WGSL, include_str!("shaders/tile_blend.wgsl")].concat().into(),
+                [
+                    BLEND_WGSL,
+                    include_str!("shaders/stroke.wgsl"),
+                    include_str!("shaders/tile_blend.wgsl"),
+                ]
+                .concat()
+                .into(),
             ),
         });
 
@@ -357,7 +366,14 @@ impl CompositePipeline {
         // --- 2. Scratch Commit Pipelines (Normal & True Erase) ---
         let commit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Tile Commit Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/tile_commit.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [
+                    include_str!("shaders/stroke.wgsl"),
+                    include_str!("shaders/tile_commit.wgsl"),
+                ]
+                .concat()
+                .into(),
+            ),
         });
 
         let commit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -470,6 +486,19 @@ impl CompositePipeline {
         let commit_erase_pipeline = make_commit_pipeline(dst_out_erase, "Tile Commit Erase (DstOut)");
         let commit_alpha_lock_pipeline =
             make_commit_pipeline(src_atop_alpha_lock, "Tile Commit Alpha Lock (SrcAtop)");
+        // The stroke takes the layer's place, as far as its opacity (the blend constant) goes.
+        let in_place = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusConstant,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let commit_retouch_pipeline = make_commit_pipeline(
+            wgpu::BlendState {
+                color: in_place,
+                alpha: in_place,
+            },
+            "Tile Commit Retouch",
+        );
 
         // --- 3. Display Presentation Pipelines ---
         let disp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -849,6 +878,7 @@ impl CompositePipeline {
             commit_normal_pipeline,
             commit_erase_pipeline,
             commit_alpha_lock_pipeline,
+            commit_retouch_pipeline,
             commit_bgl,
             bg_pipeline,
             tile_display_pipeline,
@@ -869,27 +899,26 @@ impl CompositePipeline {
         }
     }
 
-    /// Bakes one scratch tile into a writable layer tile using `Normal`, `Erase` (Destination-Out),
-    /// or `Alpha Lock` (Source-Atop), at the stroke's `opacity`.
-    #[allow(clippy::too_many_arguments)]
+    /// Bakes one scratch tile into a writable layer tile as the stroke's style says; painting on
+    /// an alpha-locked layer is Source-Atop.
     pub fn commit_scratch_tile(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         scratch_tile: &TileTexture,
         layer_tile: &TileTexture,
-        mode: StrokeBlendMode,
+        style: StrokeStyle,
         alpha_lock: bool,
-        opacity: f32,
     ) {
-        if alpha_lock && mode == StrokeBlendMode::Erase {
+        if alpha_lock && style.mode == StrokeBlendMode::Erase {
             // Erasing on an alpha-locked layer cannot alter alpha (no-op).
             return;
         }
 
         let uniforms = CommitUniforms {
-            opacity,
-            _pad: [0.0; 3],
+            opacity: style.opacity,
+            wet_edge: style.wet_edge,
+            _pad: [0.0; 2],
         };
         // Its own buffer: strokes of different opacity may share the encoder.
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -924,10 +953,11 @@ impl CompositePipeline {
             ],
         });
 
-        let pipeline = match (mode, alpha_lock) {
+        let pipeline = match (style.mode, alpha_lock) {
             (StrokeBlendMode::Normal, true) => &self.commit_alpha_lock_pipeline,
             (StrokeBlendMode::Normal, false) => &self.commit_normal_pipeline,
             (StrokeBlendMode::Erase, _) => &self.commit_erase_pipeline,
+            (StrokeBlendMode::Retouch, _) => &self.commit_retouch_pipeline,
         };
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -945,6 +975,13 @@ impl CompositePipeline {
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
+        });
+        let opacity = f64::from(style.opacity);
+        rpass.set_blend_constant(wgpu::Color {
+            r: opacity,
+            g: opacity,
+            b: opacity,
+            a: opacity,
         });
         rpass.set_pipeline(pipeline);
         rpass.set_bind_group(0, &bg, &[]);
@@ -972,7 +1009,8 @@ impl CompositePipeline {
             flags: if clip_to_dst { 1 } else { 0 },
             solid_color: [0.0; 4],
             scratch_opacity: 1.0,
-            _pad: [0.0; 3],
+            scratch_wet_edge: 0.0,
+            _pad: [0.0; 2],
         };
         let mut staging = [0u8; UNIFORM_STRIDE];
         let bytes = bytemuck::bytes_of(&uniforms);
@@ -1147,11 +1185,12 @@ impl CompositePipeline {
                 };
 
                 let scratch_mode = match scratch_tile {
-                    Some(_) => match (scratch.mode, layer.alpha_lock) {
+                    Some(_) => match (scratch.style.mode, layer.alpha_lock) {
                         (StrokeBlendMode::Normal, true) => 3u32,
                         (StrokeBlendMode::Normal, false) => 1u32,
                         (StrokeBlendMode::Erase, true) => 0u32,
                         (StrokeBlendMode::Erase, false) => 2u32,
+                        (StrokeBlendMode::Retouch, _) => 4u32,
                     },
                     None => 0u32,
                 };
@@ -1177,8 +1216,9 @@ impl CompositePipeline {
                             scratch_mode,
                             flags: solid_flag,
                             solid_color,
-                            scratch_opacity: scratch.opacity,
-                            _pad: [0.0; 3],
+                            scratch_opacity: scratch.style.opacity,
+                            scratch_wet_edge: scratch.style.wet_edge,
+                            _pad: [0.0; 2],
                         },
                     });
                 }
@@ -1195,8 +1235,9 @@ impl CompositePipeline {
                         scratch_mode,
                         flags: (if use_clip_mask { 1 } else { 0 }) | solid_flag,
                         solid_color,
-                        scratch_opacity: scratch.opacity,
-                        _pad: [0.0; 3],
+                        scratch_opacity: scratch.style.opacity,
+                        scratch_wet_edge: scratch.style.wet_edge,
+                        _pad: [0.0; 2],
                     },
                 });
                 main_counts[tile_idx] += 1;

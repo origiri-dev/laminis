@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
-use laminis_brush::{DabInstance, GRAIN_TEX_SIZE, GrayscaleTexture, TIP_TEX_SIZE};
+use laminis_brush::{BrushEffect, DabInstance, GRAIN_TEX_SIZE, GrayscaleTexture, TIP_TEX_SIZE};
 
 use laminis_color::{COLOR_WGSL, PixelFormat};
 
+use crate::retouch::{RetouchDab, RetouchPipeline, RetouchTiles};
 use crate::tile::{TILE_SIZE, TileCoord, TileTexture, blend_constant, texture_format};
 
 /// Uniform block stride satisfying WebGPU/wgpu `min_uniform_buffer_offset_alignment` (256 bytes).
@@ -27,6 +28,7 @@ struct TileDabUniforms {
 /// GPU instanced dab renderer targeting `256 × 256` premultiplied tiles.
 pub struct DabPipeline {
     pipeline: wgpu::RenderPipeline,
+    retouch: RetouchPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     tip_sampler: wgpu::Sampler,
     grain_sampler: wgpu::Sampler,
@@ -156,69 +158,27 @@ impl DabPipeline {
         let instance_layout = wgpu::VertexBufferLayout {
             array_stride: size_of::<DabInstance>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 36,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 40,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 44,
-                    shader_location: 7,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    shader_location: 8,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 52,
-                    shader_location: 9,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 56,
-                    shader_location: 10,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 60,
-                    shader_location: 11,
-                    format: wgpu::VertexFormat::Float32,
-                },
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x2, // position
+                1 => Float32,   // radius
+                2 => Float32,   // hardness
+                3 => Float32x4, // color
+                4 => Float32,   // rotation
+                5 => Float32,   // tip mode
+                6 => Float32,   // aspect ratio
+                7 => Float32,   // grain scale
+                8 => Float32,   // grain depth
+                9 => Float32,   // tip texture
+                10 => Float32,  // grain texture
             ],
         };
+        let retouch = RetouchPipeline::new(
+            device,
+            pixel_format,
+            &shader,
+            &bind_group_layout,
+            instance_layout.clone(),
+        );
 
         let premul_over = wgpu::BlendState {
             color: wgpu::BlendComponent {
@@ -267,6 +227,7 @@ impl DabPipeline {
 
         Self {
             pipeline,
+            retouch,
             bind_group_layout,
             tip_sampler,
             grain_sampler,
@@ -559,23 +520,17 @@ impl DabPipeline {
         })
     }
 
-    /// Renders `dabs` into each target `(TileCoord, &TileTexture)` using immutable per-batch
-    /// GPU buffers so multiple calls within the same `CommandEncoder` never overwrite each other.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_to_tiles(
-        &mut self,
+    /// The dabs as instances, and the bind group that places them on each of the targets, by
+    /// dynamic offset. New buffers every time, so batches in the same `CommandEncoder` never
+    /// overwrite each other.
+    fn prepare(
+        &self,
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
         targets: &[(TileCoord, &TileTexture)],
         dabs: &[DabInstance],
         canvas_w: u32,
         canvas_h: u32,
-    ) {
-        if dabs.is_empty() || targets.is_empty() {
-            return;
-        }
-
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
         let instance_bytes = bytemuck::cast_slice(dabs);
         let instance_size = (instance_bytes.len() as u64)
             .div_ceil(wgpu::COPY_BUFFER_ALIGNMENT)
@@ -630,6 +585,49 @@ impl DabPipeline {
             &self.sel_view,
             &self.sel_sampler,
         );
+        (instance_buffer, bind_group)
+    }
+
+    /// Smears or blurs the targets with `dabs`, each after the one before it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn retouch_tiles(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        tiles: &RetouchTiles<'_>,
+        dabs: &[RetouchDab],
+        effect: BrushEffect,
+        alpha_lock: bool,
+        canvas: (u32, u32),
+    ) {
+        if dabs.is_empty() || tiles.targets.is_empty() {
+            return;
+        }
+        let stamps: Vec<DabInstance> = dabs.iter().map(|retouch| retouch.dab).collect();
+        let (instances, bind_group) =
+            self.prepare(device, tiles.targets, &stamps, canvas.0, canvas.1);
+        self.retouch.draw(
+            device, encoder, &bind_group, &instances, tiles, dabs, effect, alpha_lock, canvas,
+        );
+    }
+
+    /// Renders `dabs` into each target `(TileCoord, &TileTexture)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_to_tiles(
+        &mut self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &[(TileCoord, &TileTexture)],
+        dabs: &[DabInstance],
+        canvas_w: u32,
+        canvas_h: u32,
+    ) {
+        if dabs.is_empty() || targets.is_empty() {
+            return;
+        }
+        let (instance_buffer, bind_group) =
+            self.prepare(device, targets, dabs, canvas_w, canvas_h);
 
         for (i, (_, tile)) in targets.iter().enumerate() {
             let dynamic_offset = (i * UNIFORM_STRIDE) as u32;
