@@ -6,7 +6,7 @@ use laminis_brush::DabInstance;
 use laminis_canvas::{
     LayerPart,
     BlendMode, BlendSpace, Canvas, CanvasBackground, FillSettings, FilterKind, PixelFormat,
-    Precision, StrokeStyle, TILE_SIZE, TileCoord, TileSlot, TransformParams,
+    Precision, SelectionMode, StrokeStyle, TILE_SIZE, TileCoord, TileSlot, TransformParams,
 };
 use laminis_color::{composite, linear_to_srgb, over, srgb_to_linear};
 
@@ -292,7 +292,7 @@ fn moving_pixels_keeps_them_exactly() {
         ] {
             canvas.update_transform(&gpu.device, &gpu.queue, params);
         }
-        canvas.commit_transform();
+        canvas.commit_transform(&gpu.device, &gpu.queue);
         let after = gpu.stored(&canvas, 0);
         let bpp = format.bytes_per_pixel();
         let pixel = |bytes: &[u8], x: u32, y: u32| {
@@ -355,5 +355,69 @@ fn tiles_put_away_as_one_color_are_still_there() {
         let at = Vec2::new(3.0, 3.0);
         assert!(canvas.flood_fill(&gpu.device, &gpu.queue, at, fill, &settings));
         assert_eq!(color(&canvas, 0), [0, 0, 255, 255], "filled {format:?}");
+    }
+}
+
+/// What a transform makes of single pixels, computed here once more: between
+/// the four lifted ones around where each came from, over what stayed behind.
+#[test]
+fn a_turned_and_stretched_cutout_is_drawn_over_what_stays() {
+    let Some(gpu) = Gpu::new() else { return };
+    for format in PixelFormat::all() {
+        let mut canvas = gpu.canvas(format);
+        let pixels = colors(format, 9);
+        gpu.put(&mut canvas, 0, &pixels);
+        let stored = format.decode(&gpu.stored(&canvas, 0));
+        let (from, to) = (Vec2::new(60.0, 70.0), Vec2::new(140.0, 120.0));
+        canvas.select_rect(&gpu.device, &gpu.queue, from, to, SelectionMode::Replace);
+        assert!(canvas.begin_transform(&gpu.device, &gpu.queue));
+        let params = TransformParams {
+            tx: 12.3,
+            ty: 20.6,
+            scale_x: 1.4,
+            scale_y: -0.9,
+            rotation: 0.5,
+        };
+        canvas.update_transform(&gpu.device, &gpu.queue, params);
+        let made = format.decode(&gpu.stored(&canvas, 0));
+
+        let lifted = |x: f32, y: f32| {
+            let at = Vec2::new(x, y);
+            let inside = at.cmpge(from).all() && at.cmplt(to).all();
+            inside.then(|| stored[y as usize * TILE_SIZE as usize + x as usize])
+        };
+        let mean = |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t);
+        let pivot = (from + to) * 0.5;
+        let turned = Vec2::from_angle(-params.rotation);
+        let mut worst = 0.0f32;
+        for (n, pixel) in made.iter().enumerate() {
+            let (x, y) = ((n as u32 % TILE_SIZE) as f32, (n as u32 / TILE_SIZE) as f32);
+            let below = match lifted(x, y) {
+                Some(_) => [0.0; 4],
+                None => stored[n],
+            };
+            let away = Vec2::new(x + 0.5, y + 0.5) - pivot - Vec2::new(params.tx, params.ty);
+            let source = turned.rotate(away) / Vec2::new(params.scale_x, params.scale_y) + pivot - 0.5;
+            // Whether the very edge is in is a matter of rounding.
+            let edge = (source - (from - 0.5)).abs().min((source - (to - 0.5)).abs());
+            if edge.min_element() < 1e-2 {
+                continue;
+            }
+            let inside = source.cmpge(from - 0.5).all() && source.cmple(to - 0.5).all();
+            let wanted = if inside {
+                let (cell, part) = (source.floor(), source - source.floor());
+                let at = |dx: f32, dy: f32| lifted(cell.x + dx, cell.y + dy).unwrap_or([0.0; 4]);
+                let upper = mean(at(0.0, 0.0), at(1.0, 0.0), part.x);
+                let lower = mean(at(0.0, 1.0), at(1.0, 1.0), part.x);
+                let top: [f32; 4] = mean(upper, lower, part.y);
+                std::array::from_fn(|c| top[c] + below[c] * (1.0 - top[3]))
+            } else {
+                below
+            };
+            for c in 0..4 {
+                worst = worst.max((pixel[c] - wanted[c]).abs());
+            }
+        }
+        assert!(worst < 0.012, "{format:?}: off by {worst}");
     }
 }

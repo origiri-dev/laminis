@@ -7,7 +7,7 @@ use laminis_brush::{
     builtin_tip_textures,
 };
 use laminis_canvas::{
-    BrushPreviewer, Canvas, FillSettings, Gradient, GradientKind, LayerPart, PixelFormat, SelectionMode, StrokeStyle, TILE_SIZE, TileCoord, TileSlot,
+    BrushPreviewer, Canvas, FillSettings, Gradient, GradientKind, LayerPart, PixelFormat, SelectionMode, StrokeStyle, TILE_SIZE, TileCoord, TileSlot, TransformParams,
 };
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
@@ -760,4 +760,86 @@ fn the_canvas_changes_its_size_and_back() {
         assert!(doc.canvas.undo(&doc.device, &doc.queue));
         assert!(before == doc.canvas.read_layer_pixels(0, &doc.device, &doc.queue));
     }
+}
+
+#[test]
+fn a_transform_takes_the_selection_along_and_undo_brings_it_back() {
+    let Some(mut doc) = Doc::all().into_iter().next() else {
+        return;
+    };
+    doc.paint(RED);
+    let middle = Vec2::splat(AT);
+    let (from, to) = (middle - 8.0, middle + 8.0);
+    let (device, queue) = (&doc.device, &doc.queue);
+    let canvas = &mut doc.canvas;
+    canvas.select_rect(device, queue, from, to, SelectionMode::Replace);
+    let was = canvas.selection.bounds();
+    assert!(canvas.begin_transform(device, queue));
+    // The box is around what was lifted, and the outline waits.
+    let frame = canvas.transform_session.as_ref().unwrap().frame();
+    assert_eq!(frame.transform_point2(Vec2::ZERO), from);
+    assert_eq!(frame.transform_point2(Vec2::ONE), to);
+    assert!(!canvas.shows_ants());
+
+    let params = TransformParams { tx: 30.0, ty: -20.0, scale_x: 2.0, scale_y: -1.0, rotation: 0.0 };
+    canvas.update_transform(device, queue, params);
+    assert!(canvas.commit_transform(device, queue));
+    let moved = middle + Vec2::new(30.0, -20.0);
+    let reach = Vec2::new(16.0, 8.0);
+    let (min, max) = (moved - reach, moved + reach);
+    let now = Some((min.x as u32, min.y as u32, max.x as u32, max.y as u32));
+    let solid = |canvas: &Canvas| {
+        let mask = &canvas.selection;
+        let at = |p: Vec2| mask.is_selected(p.x as u32, p.y as u32);
+        at(min + 1.0) && at(max - 2.0) && !at(min - 2.0) && !at(from + 1.0)
+    };
+    assert!(solid(canvas), "{:?} is not {now:?}", canvas.selection.bounds());
+    assert!(canvas.shows_ants());
+
+    assert!(canvas.undo(device, queue));
+    assert_eq!(canvas.selection.bounds(), was);
+    assert!(canvas.redo(device, queue));
+    assert!(solid(canvas));
+
+    // Taken back before it is done, nothing of it is left.
+    assert!(canvas.begin_transform(device, queue));
+    canvas.update_transform(device, queue, params);
+    assert!(canvas.cancel_transform());
+    assert!(solid(canvas));
+}
+
+#[test]
+fn a_transform_uses_its_tiles_again_and_leaves_none_behind() {
+    let Some(mut doc) = Doc::all().into_iter().next() else {
+        return;
+    };
+    // On the corner of all four tiles.
+    doc.paint(RED);
+    let (device, queue) = (&doc.device, &doc.queue);
+    let canvas = &mut doc.canvas;
+    let coords = |canvas: &Canvas| {
+        let mut coords: Vec<TileCoord> = canvas.layers[0].tiles.coords().collect();
+        coords.sort();
+        coords
+    };
+    let before = coords(canvas);
+    assert_eq!(before.len(), 4);
+    let by = |tx: f32, ty: f32| TransformParams { tx, ty, ..Default::default() };
+    assert!(canvas.begin_transform(device, queue));
+    for _ in 0..3 {
+        // All into the first tile, then across the lower two.
+        canvas.update_transform(device, queue, by(-100.0, -100.0));
+        assert_eq!(coords(canvas), [TileCoord::new(0, 0)]);
+        canvas.update_transform(device, queue, by(0.0, 100.0));
+        assert_eq!(coords(canvas), [TileCoord::new(0, 1), TileCoord::new(1, 1)]);
+    }
+    // So small that nothing is left of it.
+    let gone = TransformParams { scale_x: 0.0, ..Default::default() };
+    canvas.update_transform(device, queue, gone);
+    assert!(coords(canvas).is_empty());
+    canvas.update_transform(device, queue, by(0.0, 100.0));
+    assert!(canvas.commit_transform(device, queue));
+    assert_eq!(coords(canvas), [TileCoord::new(0, 1), TileCoord::new(1, 1)]);
+    assert!(canvas.undo(device, queue));
+    assert_eq!(coords(canvas), before);
 }

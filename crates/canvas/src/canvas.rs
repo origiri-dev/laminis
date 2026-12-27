@@ -14,6 +14,7 @@ use crate::filter::{
     FilterKind, FilterParams, FilterPipeline, FilterSession, expand_filter_coords,
 };
 use crate::flood_fill::{FillReference, FillSettings, compute_flood_fill_mask};
+use crate::handles::HandleBox;
 use crate::guides::{CanvasGuides, ShapeKind, generate_shape_outline_dabs};
 use crate::history::{
     CanvasSize, Document, HistoryApplied, HistoryEntry, HistoryManager, LayerOrder, MaskChange,
@@ -32,6 +33,7 @@ use crate::tile::{
     compress_raw_tile, decompress_tile_raw, texture_format, tile_byte_size, tiles_for_rect,
 };
 use crate::transform::CanvasTransform;
+use crate::transform_pipeline::{Cutout, Landing, TransformPipeline};
 use crate::transform_session::{TransformParams, TransformSession};
 
 /// How many tiles one readback buffer holds at most: 32 MiB of 16-bit tiles.
@@ -59,12 +61,15 @@ pub struct Canvas {
     pub dab_pipeline: DabPipeline,
     pub composite_pipeline: CompositePipeline,
     pub filter_pipeline: FilterPipeline,
+    transform_pipeline: TransformPipeline,
     thumbnail_pipeline: ThumbnailPipeline,
     pub transform: CanvasTransform,
     pub background: CanvasBackground,
     pub cursor: CursorOverlay,
     pub smudge_engine: ColorSmudgeEngine,
     pub selection: SelectionMask,
+    /// The box around what is transformed, drawn over all but the cursor.
+    pub handles: Option<HandleBox>,
     /// A selection being dragged, outlined as the selected one is.
     pub selection_draft: Option<SelectionDraft>,
     pub ants_style: AntsStyle,
@@ -100,6 +105,7 @@ impl Canvas {
         let dab_pipeline = DabPipeline::new(device, pixel_format);
         let composite_pipeline = CompositePipeline::new(device, pixel_format, display_format);
         let filter_pipeline = FilterPipeline::new(device, pixel_format);
+        let transform_pipeline = TransformPipeline::new(device, pixel_format);
         let thumbnail_pipeline = ThumbnailPipeline::new(device, pixel_format);
         let transform = CanvasTransform::new(
             Vec2::new(width as f32, height as f32),
@@ -122,12 +128,14 @@ impl Canvas {
             dab_pipeline,
             composite_pipeline,
             filter_pipeline,
+            transform_pipeline,
             thumbnail_pipeline,
             transform,
             background: CanvasBackground::White,
             cursor: CursorOverlay::default(),
             smudge_engine,
             selection: SelectionMask::new(width, height),
+            handles: None,
             selection_draft: None,
             ants_style: AntsStyle::default(),
             ants_time: 0.0,
@@ -1076,6 +1084,7 @@ impl Canvas {
             size: self.size(),
             layers: &mut self.layers,
             active_idx: &mut self.active_layer_idx,
+            selection: &mut self.selection,
         };
         let applied = self.history.undo(document);
         self.show_applied(applied, device, queue)
@@ -1090,6 +1099,7 @@ impl Canvas {
             size: self.size(),
             layers: &mut self.layers,
             active_idx: &mut self.active_layer_idx,
+            selection: &mut self.selection,
         };
         let applied = self.history.redo(document);
         self.show_applied(applied, device, queue)
@@ -1121,6 +1131,9 @@ impl Canvas {
         };
         if let Some(size) = applied.size {
             self.set_size(size, device, queue);
+        }
+        if applied.selection_changed {
+            self.sync_selection_gpu(device, queue);
         }
         self.dirty_tiles.extend(applied.tiles);
         if applied.layers_changed {
@@ -1394,7 +1407,11 @@ impl Canvas {
         let ants = Ants {
             style: self.ants_style,
             time: self.ants_time,
-            mask: self.dab_pipeline.active_selection_view(),
+            // While its pixels are transformed the box says where they are.
+            mask: self
+                .dab_pipeline
+                .active_selection_view()
+                .filter(|_| self.transform_session.is_none()),
             draft: self.selection_draft.as_ref(),
         };
 
@@ -1408,6 +1425,7 @@ impl Canvas {
             self.background,
             cursor_opt,
             self.shows_ants().then_some(&ants),
+            self.handles.as_ref(),
             Some(&self.guides),
         );
     }
@@ -1462,6 +1480,7 @@ impl Canvas {
             &all_tiles,
             &thumb_transform,
             self.background,
+            None,
             None,
             None,
             None,
@@ -1846,7 +1865,7 @@ impl Canvas {
 
     /// Whether there is an outline of a selection to keep moving.
     pub fn shows_ants(&self) -> bool {
-        self.selection.active || self.selection_draft.is_some()
+        self.selection.active && self.transform_session.is_none() || self.selection_draft.is_some()
     }
 
     pub fn select_rect(
@@ -2111,38 +2130,51 @@ impl Canvas {
         if self.layers[idx].tiles.is_empty() {
             return false;
         }
+        // Solid and compressed tiles are drawn on as textures too
+        self.hydrate_layer(idx, device, queue);
+        let format = self.pixel_format;
+        let bpp = format.bytes_per_pixel();
+        // The last quarter of a pixel is its alpha, in every format
+        let covers = |pixel: &[u8]| pixel[bpp / 4 * 3..].iter().any(|&b| b != 0);
+
         // The box around the pixels to lift, and the tiles they are in
-        let coords: Vec<TileCoord> = self.layers[idx].tiles.coords().collect();
+        let mut tiles = self.read_grid(device, queue, &self.layers[idx].tiles);
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (self.width, self.height, 0, 0);
-        let mut base = HashMap::new();
-        for coord in coords {
-            let pixels = self.layer_tile_pixels(device, queue, idx, LayerPart::Pixels, coord);
+        tiles.retain(|&coord, bytes| {
             let mut lifts = false;
             for (at, x, y) in self.tile_area(coord) {
-                if pixels[at][3] > 0.0 && self.lifts(x, y) {
+                if covers(&bytes[at * bpp..][..bpp]) && self.lifts(x, y) {
                     (min_x, min_y) = (min_x.min(x), min_y.min(y));
                     (max_x, max_y) = (max_x.max(x + 1), max_y.max(y + 1));
                     lifts = true;
                 }
             }
-            if lifts {
-                base.insert(coord, pixels);
-            }
-        }
-        if base.is_empty() {
+            lifts
+        });
+        if tiles.is_empty() {
             return false;
         }
 
         let (cutout_w, cutout_h) = (max_x - min_x, max_y - min_y);
-        let mut cutout = vec![[0.0f32; 4]; (cutout_w * cutout_h) as usize];
-        for (&coord, pixels) in &mut base {
+        let mut cutout = vec![0u8; cutout_w as usize * cutout_h as usize * bpp];
+        let mut base = HashMap::new();
+        for (coord, mut bytes) in tiles {
             for (at, x, y) in self.tile_area(coord) {
-                if pixels[at][3] > 0.0 && self.lifts(x, y) {
-                    let to = (y - min_y) * cutout_w + (x - min_x);
-                    cutout[to as usize] = std::mem::take(&mut pixels[at]);
+                let pixel = &mut bytes[at * bpp..][..bpp];
+                if covers(pixel) && self.lifts(x, y) {
+                    let to = (y - min_y) as usize * cutout_w as usize + (x - min_x) as usize;
+                    cutout[to * bpp..][..bpp].copy_from_slice(pixel);
+                    pixel.fill(0);
                 }
             }
+            let stays = bytes.iter().any(|&b| b != 0).then(|| {
+                let tile = self.tile_pool.acquire_uninitialized(device);
+                tile.upload(queue, format, &bytes);
+                Arc::new(tile)
+            });
+            base.insert(coord, stays);
         }
+        let cutout = Cutout::new(device, queue, format, [cutout_w, cutout_h], &cutout);
 
         // Every tile of the grid, so undo and cancel also clear new ones
         let original_tiles = self.layers[idx].tiles.snapshot_tiles(&self.grid_coords());
@@ -2159,7 +2191,8 @@ impl Canvas {
             canvas_w: self.width,
             canvas_h: self.height,
             params: TransformParams::default(),
-            shown: HashSet::new(),
+            drawn: HashMap::new(),
+            spare: Vec::new(),
         });
         true
     }
@@ -2169,7 +2202,8 @@ impl Canvas {
         !self.selection.active || self.selection.is_selected(x, y)
     }
 
-    /// Updates live transform parameters and renders the bilinear preview onto the target layer.
+    /// Shows the transform as `params` have it. The layer has it from then on:
+    /// committing changes no pixel any more.
     pub fn update_transform(
         &mut self,
         device: &wgpu::Device,
@@ -2180,49 +2214,97 @@ impl Canvas {
             return false;
         };
         session.params = params;
-        let landing: HashSet<TileCoord> = session.landing_tiles().into_iter().collect();
-        let mut affected = std::mem::take(&mut session.shown);
-        affected.extend(&landing);
-        affected.extend(session.base.keys());
+        let back = session.back();
+        let landing: HashSet<TileCoord> = match back {
+            Some(_) => session.landing_tiles().into_iter().collect(),
+            None => HashSet::new(),
+        };
         let original: HashMap<TileCoord, &TileSlot> = session
             .original_tiles
             .iter()
             .filter_map(|(coord, slot)| Some((*coord, slot.as_ref()?)))
             .collect();
-        for coord in affected {
-            let mut pixels = match (session.base.get(&coord), original.get(&coord)) {
-                (Some(base), _) => base.clone(),
-                (None, Some(slot)) => self.slot_pixels(device, queue, slot),
-                (None, None) => vec![[0.0; 4]; TILE_PIXELS],
-            };
-            if landing.contains(&coord) {
-                session.render_onto(coord, &mut pixels);
-            }
-            self.put_layer_tile(
-                device,
-                queue,
-                session.layer_index,
-                LayerPart::Pixels,
-                coord,
-                &pixels,
-            );
+        // What is at a tile without the lifted pixels
+        let below = |coord: TileCoord| match session.base.get(&coord) {
+            Some(base) => base.clone(),
+            None => match original.get(&coord) {
+                Some(TileSlot::Gpu(tile)) => Some(tile.clone()),
+                _ => None,
+            },
+        };
+
+        // Where they no longer are, that is all there is
+        let left: HashSet<TileCoord> = session
+            .drawn
+            .keys()
+            .chain(session.base.keys())
+            .filter(|coord| !landing.contains(coord))
+            .copied()
+            .collect();
+        let mut slots: Vec<(TileCoord, Option<TileSlot>)> = Vec::new();
+        for coord in left {
+            session.spare.extend(session.drawn.remove(&coord));
+            slots.push((coord, below(coord).map(TileSlot::Gpu)));
         }
-        session.shown = landing;
+        for &coord in &landing {
+            let tile = session.drawn.entry(coord).or_insert_with(|| {
+                let spare = session.spare.pop();
+                spare.unwrap_or_else(|| Arc::new(self.tile_pool.acquire_uninitialized(device)))
+            });
+            slots.push((coord, Some(TileSlot::Gpu(tile.clone()))));
+        }
+        if let Some(back) = back {
+            let bases: Vec<_> = landing.iter().map(|&coord| (coord, below(coord))).collect();
+            let tiles: Vec<Landing> = bases
+                .iter()
+                .map(|(coord, base)| Landing {
+                    coord: *coord,
+                    base: base.as_deref(),
+                    onto: &session.drawn[coord],
+                })
+                .collect();
+            self.transform_pipeline
+                .draw(device, queue, &session.cutout, back, &tiles);
+        }
+
+        for (coord, slot) in slots {
+            if let Some(layer) = self.layers.get_mut(session.layer_index) {
+                let old = match slot {
+                    Some(slot) => layer.tiles.insert_slot(coord, slot),
+                    None => layer.tiles.remove_slot(coord),
+                };
+                self.tile_pool.release_slot_opt(old);
+            }
+            self.dirty_tiles.insert(coord);
+        }
         self.transform_session = Some(session);
         true
     }
 
     /// Commits the active Transform Session, pushing the pre-transform CoW snapshot to Undo history.
-    pub fn commit_transform(&mut self) -> bool {
+    pub fn commit_transform(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let Some(session) = self.transform_session.take() else {
             return false;
         };
-        self.history.push_tiles(
-            session.layer_id,
-            LayerPart::Pixels,
-            session.original_tiles,
-            &mut self.tile_pool,
-        );
+        // What is selected goes along with its pixels.
+        let selection = self.selection.active.then(|| {
+            let moved = self.selection.transformed(session.map());
+            std::mem::replace(&mut self.selection, moved)
+        });
+        if selection.is_some() {
+            self.sync_selection_gpu(device, queue);
+        }
+        let tiles = TileChange {
+            layer_id: session.layer_id,
+            part: LayerPart::Pixels,
+            tiles: session.original_tiles,
+        };
+        let entry = HistoryEntry {
+            tiles: Some(tiles),
+            selection,
+            ..Default::default()
+        };
+        self.history.push(entry, &mut self.tile_pool);
         self.mark_all_occupied_dirty();
         true
     }
@@ -2572,6 +2654,7 @@ impl Canvas {
             self.composite_pipeline =
                 CompositePipeline::new(device, pixel_format, self.display_format);
             self.filter_pipeline = FilterPipeline::new(device, pixel_format);
+            self.transform_pipeline = TransformPipeline::new(device, pixel_format);
             self.thumbnail_pipeline = ThumbnailPipeline::new(device, pixel_format);
         }
 
@@ -2585,6 +2668,7 @@ impl Canvas {
         self.smudge_engine = ColorSmudgeEngine::new(w, h, self.pixel_format.blend_space);
         self.selection = SelectionMask::new(w, h);
         self.selection_draft = None;
+        self.handles = None;
         self.sync_selection_gpu(device, queue);
 
         self.transform.canvas_size = Vec2::new(w as f32, h as f32);

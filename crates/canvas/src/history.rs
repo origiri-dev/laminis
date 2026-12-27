@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use crate::layer::{Layer, LayerMask, LayerPart};
+use crate::selection::SelectionMask;
 use crate::tile::{SparseTileGrid, TileCoord, TilePool, TileSlot, TileTexture};
 
 /// Default cap on total GPU tile handles retained across `undo_stack` before offloading.
@@ -77,6 +78,8 @@ pub(crate) struct HistoryEntry {
     pub size: Option<SizeChange>,
     pub mask: Option<MaskChange>,
     pub tiles: Option<TileChange>,
+    /// What was selected, where the step changed it along with the pixels.
+    pub selection: Option<SelectionMask>,
 }
 
 /// The document a step is applied to.
@@ -84,6 +87,7 @@ pub(crate) struct Document<'a> {
     pub layers: &'a mut Vec<Layer>,
     pub active_idx: &'a mut usize,
     pub size: CanvasSize,
+    pub selection: &'a mut SelectionMask,
 }
 
 /// What an undo or redo changed.
@@ -94,6 +98,7 @@ pub(crate) struct HistoryApplied {
     pub layers_changed: bool,
     /// The size the canvas has now, if that changed.
     pub size: Option<CanvasSize>,
+    pub selection_changed: bool,
 }
 
 fn find(layers: &mut [Layer], id: u32) -> Option<&mut Layer> {
@@ -107,13 +112,16 @@ impl HistoryEntry {
             layers,
             active_idx,
             size,
+            selection,
         } = document;
         let mut inverse = Self::default();
         let mut applied = HistoryApplied {
             tiles: Vec::new(),
             layers_changed: false,
             size: None,
+            selection_changed: self.selection.is_some(),
         };
+        inverse.selection = self.selection.map(|was| std::mem::replace(selection, was));
         if let Some(OrderChange { order, detached }) = self.order {
             let now = LayerOrder::of(layers, *active_idx);
             let mut by_id: HashMap<u32, Layer> = layers

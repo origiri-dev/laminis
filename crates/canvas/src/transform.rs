@@ -1,4 +1,4 @@
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Affine2, Mat4, Vec2, Vec3};
 
 /// 2D Canvas viewport transform handling pan, zoom, rotation, and horizontal/vertical mirror flip.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +87,13 @@ impl CanvasTransform {
         let (sx, sy) = self.signed_scale();
         let canvas_center = self.canvas_size * 0.5;
         Vec2::new(unrotated.x / sx, unrotated.y / sy) + canvas_center
+    }
+
+    /// Takes canvas pixels to screen pixels, as [`Self::canvas_to_screen`] does.
+    pub fn to_screen(&self) -> Affine2 {
+        let origin = self.canvas_to_screen(Vec2::ZERO);
+        let axis = |unit| self.canvas_to_screen(unit) - origin;
+        Affine2::from_cols(axis(Vec2::X), axis(Vec2::Y), origin)
     }
 
     /// Converts a canvas pixel coordinate `[0..W, 0..H]` into screen pixel position `[0..width, 0..height]`.

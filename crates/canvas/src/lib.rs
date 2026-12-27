@@ -18,6 +18,7 @@ pub mod fill;
 pub mod filter;
 pub mod flood_fill;
 pub mod guides;
+mod handles;
 pub mod history;
 pub mod layer;
 mod mask;
@@ -30,6 +31,7 @@ pub mod smudge;
 pub mod thumbnail;
 pub mod tile;
 pub mod transform;
+mod transform_pipeline;
 pub mod transform_session;
 
 pub use ants::{Ants, AntsStyle, SelectionDraft};
@@ -43,6 +45,7 @@ pub use guides::{
     ShapeKind, ShapePreview, SymmetryMode, SymmetryRuler, constrain_shape_end,
     generate_shape_outline_dabs,
 };
+pub use handles::{HandleBox, HandleStyle};
 pub use history::HistoryManager;
 pub use laminis_color::{BlendMode, BlendSpace, PixelFormat, Precision};
 pub use fill::{Gradient, GradientKind};

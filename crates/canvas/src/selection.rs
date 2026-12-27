@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use glam::Vec2;
+use glam::{Affine2, Vec2};
 
 /// Boolean combination mode for modifying an existing selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -139,6 +139,44 @@ impl SelectionMask {
         } else {
             None
         }
+    }
+
+    /// The selection with everything in it put where `map` takes it.
+    pub(crate) fn transformed(&self, map: Affine2) -> Self {
+        let mut made = Self::new(self.width, self.height);
+        let Some((left, top, right, bottom)) = self.bounds().filter(|_| map.matrix2.determinant() != 0.0) else {
+            return made;
+        };
+        let corners = [(left, top), (right, top), (left, bottom), (right, bottom)]
+            .map(|(x, y)| map.transform_point2(Vec2::new(x as f32, y as f32)));
+        let min = corners.into_iter().fold(Vec2::INFINITY, Vec2::min).floor();
+        let max = corners.into_iter().fold(Vec2::NEG_INFINITY, Vec2::max).ceil();
+        let size = Vec2::new(self.width as f32, self.height as f32);
+        let (min, max) = (min.clamp(Vec2::ZERO, size), max.clamp(Vec2::ZERO, size));
+
+        let at = |x: i64, y: i64| -> f32 {
+            let inside = x >= 0 && y >= 0 && x < i64::from(self.width) && y < i64::from(self.height);
+            match inside {
+                true => f32::from(self.data[(y * i64::from(self.width) + x) as usize]),
+                false => 0.0,
+            }
+        };
+        let back = map.inverse();
+        made.ensure_buffer();
+        for y in min.y as u32..max.y as u32 {
+            for x in min.x as u32..max.x as u32 {
+                // Between the four pixels around where it came from.
+                let from = back.transform_point2(Vec2::new(x as f32 + 0.5, y as f32 + 0.5)) - 0.5;
+                let (cell, part) = (from.floor(), from - from.floor());
+                let (cx, cy) = (cell.x as i64, cell.y as i64);
+                let upper = at(cx, cy) * (1.0 - part.x) + at(cx + 1, cy) * part.x;
+                let lower = at(cx, cy + 1) * (1.0 - part.x) + at(cx + 1, cy + 1) * part.x;
+                let value = upper * (1.0 - part.y) + lower * part.y;
+                made.data[(y * self.width + x) as usize] = value.round() as u8;
+            }
+        }
+        made.refresh_active();
+        made
     }
 
     /// Combines a boolean region mask into `self` according to `mode`.

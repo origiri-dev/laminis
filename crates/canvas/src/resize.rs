@@ -140,7 +140,7 @@ impl Canvas {
     }
 
     /// The stored bytes of every tile of a grid.
-    fn read_grid(
+    pub(crate) fn read_grid(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,

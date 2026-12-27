@@ -1,9 +1,11 @@
-//! The outline of the selection, on the screen. Skipped without a GPU adapter.
+//! The outline of the selection and the box of a transform, on the screen. Skipped without a GPU adapter.
 
 use std::collections::BTreeSet;
 
-use glam::Vec2;
-use laminis_canvas::{AntsStyle, Canvas, PixelFormat, SelectionDraft, SelectionMode};
+use glam::{Affine2, Vec2};
+use laminis_canvas::{
+    AntsStyle, Canvas, HandleBox, HandleStyle, PixelFormat, SelectionDraft, SelectionMode,
+};
 
 const CANVAS: u32 = 64;
 /// A row of the picture must be a multiple of 256 bytes.
@@ -215,4 +217,45 @@ fn the_outline_of_everything_is_around_the_canvas() {
     assert_eq!(thickness(&screen.outline()), [2, 2]);
     screen.canvas.transform.rotation = 0.6;
     assert!(screen.outline().len() > 4 * 90);
+}
+
+#[test]
+fn an_upright_box_has_sharp_lines_and_its_handles_are_filled() {
+    let Some(mut screen) = Screen::new() else {
+        return;
+    };
+    let color = |c: [u8; 4]| c.map(|v| f32::from(v) / 255.0);
+    const FILL: [u8; 4] = [0, 255, 0, 255];
+    let style = HandleStyle {
+        fill: color(FILL),
+        line: color(LIGHT),
+        edge: color(DARK),
+        line_width_px: 1.0,
+        edge_width_px: 1.0,
+        handle_line_width_px: 1.0,
+        size_px: 9.0,
+    };
+    // Not on whole pixels.
+    let frame = Affine2::from_cols(Vec2::X * 100.0, Vec2::Y * 60.0, Vec2::new(50.3, 90.6));
+    let corner = frame.transform_point2(Vec2::ZERO);
+    screen.canvas.handles = Some(HandleBox {
+        frame,
+        squares: vec![corner],
+        turn: Some((Vec2::new(100.3, 60.6), Vec2::new(100.3, 90.6))),
+        style,
+    });
+    let (line, edge) = (screen.pixels(&[LIGHT]), screen.pixels(&[DARK]));
+    // Across its left and right side: one of the line, one of the edge.
+    let across = |pixels: &Pixels, y: u32| pixels.iter().filter(|p| p.1 == y).count();
+    assert_eq!((across(&line, 120), across(&edge, 120)), (2, 2));
+    // The line to the round handle, with an edge on both sides.
+    assert_eq!((across(&line, 78), across(&edge, 78)), (1, 2));
+    let filled = screen.pixels(&[FILL]);
+    assert!(filled.contains(&(50, 90)) && filled.contains(&(100, 60)));
+    // The square one is 9 across with its line, the round one less at its corners.
+    assert_eq!(across(&filled, 90), 7);
+    let square = filled.iter().filter(|p| p.0 < 70).count();
+    assert_eq!(square, 49);
+    let round = filled.len() - square;
+    assert!((25..45).contains(&round), "{round}");
 }

@@ -9,6 +9,7 @@ use laminis_color::{BLEND_WGSL, BlendMode, BlendSpace, COLOR_WGSL, PixelFormat, 
 
 use crate::ants::{Ants, AntsPipeline};
 use crate::guides::CanvasGuides;
+use crate::handles::{HandleBox, HandlesPipeline};
 use crate::layer::{LayerPart, Layer, effective_opacity, effective_visibility, find_clip_base_index};
 use crate::scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
 use crate::tile::{
@@ -187,6 +188,7 @@ pub struct CompositePipeline {
 
     // 5. The outline of the selection
     ants_pipeline: AntsPipeline,
+    handles_pipeline: HandlesPipeline,
 
     // 6. Screen-pixel GPU guides (Grid, Symmetry, Perspective, Live Shape preview)
     guides_pipeline: wgpu::RenderPipeline,
@@ -720,6 +722,7 @@ impl CompositePipeline {
 
         // --- 5. The outline of the selection ---
         let ants_pipeline = AntsPipeline::new(device, display_format);
+        let handles_pipeline = HandlesPipeline::new(device, display_format);
 
         // --- 6. Guides & Live Shape Preview Pipeline ---
         let guides_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -816,6 +819,7 @@ impl CompositePipeline {
             cursor_uniform_buf,
             cursor_bg,
             ants_pipeline,
+            handles_pipeline,
             guides_pipeline,
             guides_uniform_buf,
             guides_bg,
@@ -1333,6 +1337,7 @@ impl CompositePipeline {
         background: CanvasBackground,
         cursor: Option<&CursorOverlay>,
         ants: Option<&Ants>,
+        handles: Option<&HandleBox>,
         guides: Option<&CanvasGuides>,
     ) {
         let [bg_color, bg_other] = background.colors().map(|[r, g, b]| {
@@ -1429,6 +1434,9 @@ impl CompositePipeline {
             .collect();
 
         let ants = ants.map(|ants| self.ants_pipeline.prepare(device, queue, transform, ants));
+        let handles = handles.map(|handles| {
+            self.handles_pipeline.prepare(device, queue, transform.viewport_size, handles)
+        });
 
         let active_guides = guides.filter(|g| g.any_visible());
         if let Some(g) = active_guides {
@@ -1523,6 +1531,9 @@ impl CompositePipeline {
         // 4. The outline of the selection
         if let Some(ants) = &ants {
             self.ants_pipeline.draw(&mut rpass, ants);
+        }
+        if let Some(handles) = &handles {
+            self.handles_pipeline.draw(&mut rpass, handles);
         }
 
         // 5. GPU dual-contrast brush cursor ring
