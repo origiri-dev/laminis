@@ -7,6 +7,7 @@ use glam::Vec2;
 use laminis_brush::{BrushEffect, BrushSettings, DabInstance};
 use laminis_color::{BlendMode, PixelFormat, over};
 
+use crate::ants::{Ants, AntsStyle, SelectionDraft};
 use crate::composite_pipeline::{CanvasBackground, CompositePipeline, CursorOverlay};
 use crate::dab_pipeline::DabPipeline;
 use crate::filter::{
@@ -64,6 +65,9 @@ pub struct Canvas {
     pub cursor: CursorOverlay,
     pub smudge_engine: ColorSmudgeEngine,
     pub selection: SelectionMask,
+    /// A selection being dragged, outlined as the selected one is.
+    pub selection_draft: Option<SelectionDraft>,
+    pub ants_style: AntsStyle,
     pub ants_time: f32,
     pub transform_session: Option<TransformSession>,
     pub filter_session: Option<FilterSession>,
@@ -124,6 +128,8 @@ impl Canvas {
             cursor: CursorOverlay::default(),
             smudge_engine,
             selection: SelectionMask::new(width, height),
+            selection_draft: None,
+            ants_style: AntsStyle::default(),
             ants_time: 0.0,
             transform_session: None,
             filter_session: None,
@@ -1385,10 +1391,12 @@ impl Canvas {
             None
         };
 
-        let ants_opt = self
-            .dab_pipeline
-            .active_selection_view()
-            .map(|v| (v, self.ants_time));
+        let ants = Ants {
+            style: self.ants_style,
+            time: self.ants_time,
+            mask: self.dab_pipeline.active_selection_view(),
+            draft: self.selection_draft.as_ref(),
+        };
 
         self.composite_pipeline.draw_display(
             device,
@@ -1399,7 +1407,7 @@ impl Canvas {
             &self.transform,
             self.background,
             cursor_opt,
-            ants_opt,
+            self.shows_ants().then_some(&ants),
             Some(&self.guides),
         );
     }
@@ -1834,6 +1842,11 @@ impl Canvas {
         } else {
             self.dab_pipeline.set_selection_mask(device, queue, None);
         }
+    }
+
+    /// Whether there is an outline of a selection to keep moving.
+    pub fn shows_ants(&self) -> bool {
+        self.selection.active || self.selection_draft.is_some()
     }
 
     pub fn select_rect(
@@ -2571,6 +2584,7 @@ impl Canvas {
         self.next_layer_id = 2;
         self.smudge_engine = ColorSmudgeEngine::new(w, h, self.pixel_format.blend_space);
         self.selection = SelectionMask::new(w, h);
+        self.selection_draft = None;
         self.sync_selection_gpu(device, queue);
 
         self.transform.canvas_size = Vec2::new(w as f32, h as f32);

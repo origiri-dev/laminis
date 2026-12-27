@@ -1,57 +1,110 @@
-// Screen-space animated Marching Ants selection border overlay shader.
+// The outline of the selection and of one being dragged, as dashes of two
+// colors. Everything about it is in screen pixels: it is as wide at every zoom,
+// and where a dash is depends on the screen only, so both look the same.
 
-struct AntsUniforms {
-    canvas_size: vec2<f32>,
-    time: f32,
-    _pad: f32,
+struct Ants {
     view_proj: mat4x4<f32>,
+    light: vec4<f32>,
+    dark: vec4<f32>,
+    canvas_size: vec2<f32>,
+    viewport_size: vec2<f32>,
+    width_px: f32,
+    dash_px: f32,
+    shift_px: f32,
+    zoom: f32,
 };
 
-@group(0) @binding(0) var<uniform> u_ants: AntsUniforms;
-@group(0) @binding(1) var t_mask: texture_2d<f32>;
-@group(0) @binding(2) var s_mask: sampler;
+@group(0) @binding(0) var<uniform> u: Ants;
+@group(1) @binding(0) var t_mask: texture_2d<f32>;
 
-struct AntsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
+// Edges are mostly on whole pixels, where rounding would decide between the
+// pixels beside them; this much always decides for the same one.
+const NUDGE: f32 = 0.01;
+
+fn ant(screen: vec2<f32>) -> vec4<f32> {
+    let along = (screen.x + screen.y - u.shift_px) / (u.dash_px * 2.0);
+    return select(u.dark, u.light, fract(along) >= 0.5);
+}
+
+// --- The mask's outline ---
+
+struct MaskOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) canvas: vec2<f32>,
 };
 
 @vertex
-fn vs_ants(@builtin(vertex_index) vid: u32) -> AntsOut {
-    var uvs = array<vec2<f32>, 6>(
+fn vs_mask(@builtin(vertex_index) index: u32) -> MaskOut {
+    var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
-    let uv = uvs[vid];
-    let canvas_pt = uv * u_ants.canvas_size;
-    var out: AntsOut;
-    out.clip_pos = u_ants.view_proj * vec4<f32>(canvas_pt, 0.0, 1.0);
-    out.uv = uv;
+    // Half of the line around the whole canvas lies outside of it.
+    let margin = vec2<f32>(u.width_px / u.zoom);
+    let canvas = mix(-margin, u.canvas_size + margin, corners[index]);
+    var out: MaskOut;
+    out.position = u.view_proj * vec4<f32>(canvas, 0.0, 1.0);
+    out.canvas = canvas;
     return out;
 }
 
+fn selected(canvas: vec2<f32>) -> bool {
+    let at = vec2<i32>(floor(canvas));
+    let size = vec2<i32>(textureDimensions(t_mask));
+    if (any(at < vec2<i32>(0)) || any(at >= size)) {
+        return false;
+    }
+    return textureLoad(t_mask, at, 0).r >= 0.5;
+}
+
 @fragment
-fn fs_ants(in: AntsOut) -> @location(0) vec4<f32> {
-    let texel = 1.0 / max(u_ants.canvas_size, vec2<f32>(1.0));
-    let c = textureSample(t_mask, s_mask, in.uv).r;
-    let l_uv = in.uv - vec2<f32>(texel.x, 0.0);
-    let r_uv = in.uv + vec2<f32>(texel.x, 0.0);
-    let u_uv = in.uv - vec2<f32>(0.0, texel.y);
-    let d_uv = in.uv + vec2<f32>(0.0, texel.y);
-
-    let sl = select(0.0, textureSample(t_mask, s_mask, l_uv).r, l_uv.x >= 0.0);
-    let sr = select(0.0, textureSample(t_mask, s_mask, r_uv).r, r_uv.x <= 1.0);
-    let su = select(0.0, textureSample(t_mask, s_mask, u_uv).r, u_uv.y >= 0.0);
-    let sd = select(0.0, textureSample(t_mask, s_mask, d_uv).r, d_uv.y <= 1.0);
-
-    let inside = c >= 0.5;
-    let is_border = inside && (sl < 0.5 || sr < 0.5 || su < 0.5 || sd < 0.5);
-    if (!is_border) {
+fn fs_mask(in: MaskOut) -> @location(0) vec4<f32> {
+    // One pixel to the right and one down on the screen, on the canvas.
+    let right = dpdx(in.canvas);
+    let down = dpdy(in.canvas);
+    let at = in.canvas + (right + down) * NUDGE;
+    let reach = u.width_px * 0.5;
+    let here = selected(at);
+    if (selected(at + right * reach) == here
+        && selected(at - right * reach) == here
+        && selected(at + down * reach) == here
+        && selected(at - down * reach) == here) {
         discard;
     }
+    return ant(in.position.xy);
+}
 
-    // Crisp screen-pixel diagonal marching ants (zoom-independent dash size)
-    let phase = fract((in.clip_pos.x + in.clip_pos.y) / 8.0 - u_ants.time * 2.2);
-    let col = select(0.05, 0.98, phase >= 0.5);
-    return vec4<f32>(col, col, col, 1.0);
+// --- The lines of what is being dragged ---
+
+fn on_screen(canvas: vec2<f32>) -> vec2<f32> {
+    let clip = u.view_proj * vec4<f32>(canvas, 0.0, 1.0);
+    return (clip.xy * vec2<f32>(0.5, -0.5) + 0.5) * u.viewport_size;
+}
+
+@vertex
+fn vs_line(
+    @builtin(vertex_index) index: u32,
+    @location(0) from_canvas: vec2<f32>,
+    @location(1) to_canvas: vec2<f32>,
+) -> @builtin(position) vec4<f32> {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
+        vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    );
+    let corner = corners[index];
+    let a = on_screen(from_canvas);
+    let b = on_screen(to_canvas);
+    let len = distance(a, b);
+    let along = select(vec2<f32>(1.0, 0.0), (b - a) / max(len, 1e-6), len > 1e-6);
+    let across = vec2<f32>(-along.y, along.x);
+    // It goes on past its ends, so that lines meet in full corners.
+    let end = select(a, b, corner.x > 0.0);
+    let screen = end + (along * corner.x + across * corner.y) * u.width_px * 0.5 - NUDGE;
+    let clip = (screen / u.viewport_size - 0.5) * vec2<f32>(2.0, -2.0);
+    return vec4<f32>(clip, 0.0, 1.0);
+}
+
+@fragment
+fn fs_line(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return ant(position.xy);
 }

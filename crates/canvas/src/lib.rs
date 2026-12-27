@@ -10,6 +10,7 @@
 //! - Selection mask, Flood Fill (Bucket), and interactive Transform sessions ([`selection`], [`flood_fill`], [`transform_session`]).
 //! - 2D viewport transform with pan, zoom, rotation, and mirror flips ([`CanvasTransform`]).
 
+mod ants;
 pub mod canvas;
 pub mod composite_pipeline;
 pub mod dab_pipeline;
@@ -31,6 +32,7 @@ pub mod tile;
 pub mod transform;
 pub mod transform_session;
 
+pub use ants::{Ants, AntsStyle, SelectionDraft};
 pub use canvas::Canvas;
 pub use composite_pipeline::{CanvasBackground, CompositePipeline, CursorOverlay};
 pub use dab_pipeline::DabPipeline;

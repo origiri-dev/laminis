@@ -32,6 +32,11 @@ impl SelectionMode {
     }
 }
 
+/// The whole pixels a rectangle between two corners covers, as its corners.
+pub(crate) fn rect_bounds(a: Vec2, b: Vec2) -> (Vec2, Vec2) {
+    (a.min(b).floor(), a.max(b).ceil())
+}
+
 /// Canvas-resolution 1-channel (`0..=255`) selection mask.
 ///
 /// Allocates zero heap memory when inactive (`!self.active`).
@@ -176,10 +181,11 @@ impl SelectionMask {
 
     /// Selects an axis-aligned rectangle defined by two canvas points.
     pub fn select_rect(&mut self, p0: Vec2, p1: Vec2, mode: SelectionMode) {
-        let min_x = p0.x.min(p1.x).floor().max(0.0) as u32;
-        let min_y = p0.y.min(p1.y).floor().max(0.0) as u32;
-        let max_x = p0.x.max(p1.x).ceil().clamp(0.0, self.width as f32) as u32;
-        let max_y = p0.y.max(p1.y).ceil().clamp(0.0, self.height as f32) as u32;
+        let size = Vec2::new(self.width as f32, self.height as f32);
+        let (min, max) = rect_bounds(p0, p1);
+        let (min_x, min_y) = (min.x.max(0.0) as u32, min.y.max(0.0) as u32);
+        let max = max.clamp(Vec2::ZERO, size);
+        let (max_x, max_y) = (max.x as u32, max.y as u32);
         if max_x <= min_x || max_y <= min_y {
             if mode == SelectionMode::Replace {
                 self.deselect();
