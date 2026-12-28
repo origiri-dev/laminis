@@ -6,7 +6,7 @@ use std::path::Path;
 
 use image::codecs::jpeg::JpegEncoder;
 use laminis_color::{BlendSpace, over};
-use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
+use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, ImageReader, Rgba};
 
 use crate::error::ProjectError;
 
@@ -151,9 +151,21 @@ pub fn export_canvas_to_image_file<P: AsRef<Path>>(
 
 /// Loads any supported raster image file (PNG, JPEG, WebP) as `(width, height, rgba8_bytes)`.
 pub fn load_image_file<P: AsRef<Path>>(path: P) -> Result<(u32, u32, Vec<u8>), ProjectError> {
-    let img = image::open(path)?.to_rgba8();
-    let (w, h) = img.dimensions();
-    Ok((w, h, img.into_raw()))
+    decode_image(&std::fs::read(path)?)
+}
+
+/// The same of the bytes of such a file, whatever it is called. A photo is turned the way it was
+/// taken.
+pub fn decode_image(file: &[u8]) -> Result<(u32, u32, Vec<u8>), ProjectError> {
+    let mut decoder = ImageReader::new(Cursor::new(file))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let image = image.to_rgba8();
+    let (w, h) = image.dimensions();
+    Ok((w, h, image.into_raw()))
 }
 
 #[cfg(test)]

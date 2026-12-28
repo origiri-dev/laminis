@@ -8,8 +8,9 @@ use glam::{IVec2, Vec2};
 use laminis_color::PixelFormat;
 
 use crate::canvas::{Canvas, READBACK_TILES};
-use crate::history::{CanvasSize, HistoryEntry, SizeChange};
-use crate::layer::LayerPart;
+use crate::history::{CanvasSize, HistoryEntry, KindChange, SizeChange};
+use crate::image::Placement;
+use crate::layer::{LayerKind, LayerPart};
 use crate::selection::{SelectionMask, StoredSelection};
 use crate::smudge::ColorSmudgeEngine;
 use crate::tile::{
@@ -42,7 +43,11 @@ impl Canvas {
         if (new.width, new.height) == (old.width, old.height) && offset == IVec2::ZERO {
             return false;
         }
-        self.change_size(device, queue, new, |tiles| {
+        let place = |was: Placement| Placement {
+            center: was.center + offset.as_vec2(),
+            ..was
+        };
+        self.change_size(device, queue, new, place, |tiles| {
             moved(tiles, format, old, new, offset)
         })
     }
@@ -74,7 +79,9 @@ impl Canvas {
         if new == old {
             return false;
         }
-        self.change_size(device, queue, new, |tiles| {
+        let side = |new: u32, old: u32| new as f32 / old as f32;
+        let ratio = Vec2::new(side(new.width, old.width), side(new.height, old.height));
+        self.change_size(device, queue, new, |was: Placement| was.sized(ratio), |tiles| {
             if (new.width, new.height) == (old.width, old.height) {
                 return tiles.clone();
             }
@@ -82,12 +89,13 @@ impl Canvas {
         })
     }
 
-    /// Puts every grid of tiles through `change`.
+    /// Puts every grid of tiles through `change`, and the images where `place` has them.
     fn change_size(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         new: CanvasSize,
+        place: impl Fn(Placement) -> Placement,
         change: impl Fn(&RawTiles) -> RawTiles,
     ) -> bool {
         if self.is_transforming() || self.is_filtering() || !self.scratch.is_empty() {
@@ -96,14 +104,40 @@ impl Canvas {
         let old = self.size();
         let format = self.pixel_format;
         let mut grids = Vec::new();
+        let mut kinds = Vec::new();
         for idx in 0..self.layers.len() {
             for part in [LayerPart::Pixels, LayerPart::Mask] {
+                if self.layers[idx].grid(part).is_none() {
+                    continue;
+                }
+                // What is made of something else is made of it again
+                let made = if part == LayerPart::Pixels {
+                    let layer = &mut self.layers[idx];
+                    let layer_id = layer.id;
+                    if let Some(&placement) = layer.kind.placement() {
+                        let now = layer.kind.clone().placed(place(placement));
+                        let kind = std::mem::replace(&mut layer.kind, now);
+                        kinds.push(KindChange { layer_id, kind });
+                    }
+                    let kind = layer.kind.clone();
+                    self.made_tiles(device, queue, &kind, new)
+                } else {
+                    None
+                };
+                let layer = &mut self.layers[idx];
+                // Tiles of one color take no room on the GPU
+                if part == LayerPart::Pixels && let LayerKind::Fill { .. } = layer.kind {
+                    let away = std::mem::replace(&mut layer.tiles, made.unwrap_or_default());
+                    grids.push((layer.id, part, away));
+                    continue;
+                }
                 let Some(grid) = self.layers[idx].grid(part) else {
                     continue;
                 };
                 let raw = self.read_grid(device, queue, grid);
-                let mut resized = SparseTileGrid::new();
-                for (coord, bytes) in change(&raw) {
+                let changed = if made.is_none() { change(&raw) } else { RawTiles::new() };
+                let mut resized = made.unwrap_or_default();
+                for (coord, bytes) in changed {
                     let slot = match compress_raw_tile(format, &bytes) {
                         Some(TileSlot::Compressed(_)) => {
                             let tile = self.tile_pool.acquire_uninitialized(device);
@@ -132,7 +166,7 @@ impl Canvas {
             }
         }
         self.record(HistoryEntry {
-            size: Some(SizeChange { size: old, grids }),
+            size: Some(SizeChange { size: old, grids, kinds }),
             selection: self.selection.active.then(|| StoredSelection::of(&self.selection)),
             ..Default::default()
         });

@@ -5,7 +5,7 @@ use glam::Vec2;
 use laminis_brush::DabInstance;
 use laminis_canvas::{
     LayerPart,
-    BlendMode, BlendSpace, Canvas, CanvasBackground, FillSettings, FilterKind, PixelFormat,
+    BlendMode, BlendSpace, Canvas, FillSettings, FilterKind, PixelFormat,
     Precision, SelectionMode, StrokeStyle, TILE_SIZE, TileCoord, TileSlot, TransformParams,
 };
 use laminis_color::{composite, linear_to_srgb, over, srgb_to_linear};
@@ -149,6 +149,8 @@ fn painted_colors_are_the_colors_picked() {
     let color = [18.0 / 255.0, 200.0 / 255.0, 3.0 / 255.0];
     for format in PixelFormat::all() {
         let mut canvas = gpu.canvas(format);
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        canvas.reset_document(device, queue, TILE_SIZE, TILE_SIZE, 72, Some([1.0; 4]), format);
         let dab = |alpha: f32| {
             let [r, g, b] = color;
             DabInstance::new(
@@ -175,7 +177,7 @@ fn painted_colors_are_the_colors_picked() {
         let [r, g, b] = color;
         let space = format.blend_space;
 
-        // Half covering paint mixes with the white paper in the blend space.
+        // Half covering paint mixes with the white below in the blend space.
         let half = paint(&mut canvas, 0.5);
         let want = space.leave(over(space.enter([r, g, b, 0.5]), [1.0; 4]));
         for (h, w) in half.iter().zip(want) {
@@ -219,13 +221,15 @@ fn the_screen_shows_what_is_exported() {
         mapped_at_creation: false,
     });
     for format in PixelFormat::all() {
-        for background in [
-            CanvasBackground::White,
-            CanvasBackground::Solid([0.16, 0.16, 0.18, 1.0]),
-        ] {
+        // With nothing on it, a tile of the fill layer is shown without a texture.
+        let fills = [[1.0; 4], [0.16, 0.16, 0.18, 1.0]];
+        for (fill, painted) in fills.into_iter().flat_map(|fill| [(fill, true), (fill, false)]) {
             let mut canvas = gpu.canvas(format);
-            canvas.background = background;
-            gpu.put(&mut canvas, 0, &colors(format, 7));
+            let (device, queue) = (&gpu.device, &gpu.queue);
+            canvas.reset_document(device, queue, TILE_SIZE, TILE_SIZE, 72, Some(fill), format);
+            if painted {
+                gpu.put(&mut canvas, 1, &colors(format, 7));
+            }
             canvas.transform.viewport_size = Vec2::splat(TILE_SIZE as f32);
             canvas.transform.pan = Vec2::ZERO;
             canvas.transform.zoom = 1.0;
@@ -253,12 +257,18 @@ fn the_screen_shows_what_is_exported() {
             let shown = readback.slice(..).get_mapped_range().unwrap().to_vec();
             readback.unmap();
             let exported = canvas.export_preview_pixels(&gpu.device, &gpu.queue);
-            for (at, (s, e)) in shown.iter().zip(&exported).enumerate() {
-                assert!(
-                    s.abs_diff(*e) <= 1,
-                    "{format:?} {background:?} byte {at}: {s} != {e}"
-                );
-            }
+            // Noise of up to one step hides the bands of 16-bit colors; where it is at its most, how
+            // the picture was rounded can add to it.
+            let (most, beyond) = match format.precision {
+                Precision::U8 => (0, 0),
+                Precision::F16 => (1, 3),
+            };
+            let off = shown.iter().zip(&exported).map(|(s, e)| s.abs_diff(*e));
+            let further: Vec<u8> = off.filter(|&off| off > most).collect();
+            assert!(
+                further.len() <= beyond && further.iter().all(|&off| off <= most + 1),
+                "{format:?} {fill:?} {painted}: {further:?}"
+            );
         }
     }
 }
@@ -377,6 +387,7 @@ fn a_turned_and_stretched_cutout_is_drawn_over_what_stays() {
             scale_x: 1.4,
             scale_y: -0.9,
             rotation: 0.5,
+            skew: 0.0,
         };
         canvas.update_transform(&gpu.device, &gpu.queue, params);
         let made = format.decode(&gpu.stored(&canvas, 0));

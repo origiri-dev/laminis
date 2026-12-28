@@ -1,14 +1,14 @@
 //! Central 2D GPU-first sparse-tile canvas orchestrator (`256×256` tiles + CoW undo).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use glam::{IVec2, Vec2};
 use laminis_brush::{BrushEffect, BrushSettings, DabInstance};
 use laminis_color::{BlendMode, PixelFormat, over};
 
 use crate::ants::{Ants, AntsStyle, SelectionDraft};
-use crate::composite_pipeline::{CanvasBackground, CompositePipeline, CursorOverlay};
+use crate::composite_pipeline::{CompositePipeline, CursorOverlay};
 use crate::dab_pipeline::DabPipeline;
 use crate::filter::{
     FilterKind, FilterParams, FilterPipeline, FilterSession, expand_filter_coords,
@@ -17,11 +17,12 @@ use crate::flood_fill::{FillReference, FillSettings, compute_flood_fill_mask};
 use crate::handles::HandleBox;
 use crate::guides::{CanvasGuides, ShapeKind, generate_shape_outline_dabs};
 use crate::history::{
-    CanvasSize, Document, HistoryApplied, HistoryEntry, HistoryManager, LayerOrder, MaskChange,
-    OrderChange, TileChange,
+    CanvasSize, Document, HistoryApplied, HistoryEntry, HistoryManager, KindChange, LayerOrder,
+    MaskChange, OrderChange, TileChange,
 };
+use crate::image::EmbeddedImage;
 use crate::layer::{
-    Layer, LayerMetadata, LayerPart, effective_opacity, effective_visibility, is_effectively_locked,
+    Layer, LayerKind, LayerMetadata, LayerPart, effective_opacity, effective_visibility, is_effectively_locked,
 };
 use crate::retouch::{RetouchDab, RetouchTiles, dab_reach};
 use crate::scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
@@ -42,7 +43,7 @@ pub(crate) const READBACK_TILES: usize = 64;
 /// Central 2D GPU-accelerated sparse-tile canvas engine.
 ///
 /// - Pixels: sparse `256 × 256` premultiplied tiles in the document's [`PixelFormat`]. Everything
-///   in here is computed on working values; only brush colors, images and the background enter
+///   in here is computed on working values; only brush colors, images and fill colors enter
 ///   as sRGB, and only the screen, exports and the eyedropper leave as sRGB.
 /// - Undo/Redo: zero-copy Copy-on-Write (`Arc<TileTexture>`) handle swaps.
 /// - Composite cache: only visible dirty tiles are re-blended on each frame.
@@ -61,10 +62,9 @@ pub struct Canvas {
     pub dab_pipeline: DabPipeline,
     pub composite_pipeline: CompositePipeline,
     pub filter_pipeline: FilterPipeline,
-    transform_pipeline: TransformPipeline,
+    pub(crate) transform_pipeline: TransformPipeline,
     thumbnail_pipeline: ThumbnailPipeline,
     pub transform: CanvasTransform,
-    pub background: CanvasBackground,
     pub cursor: CursorOverlay,
     pub smudge_engine: ColorSmudgeEngine,
     pub selection: SelectionMask,
@@ -87,12 +87,14 @@ pub struct Canvas {
     pub(crate) mask_edited: Option<u32>,
     /// Tiles touched by the active in-flight stroke (for invalidation on cancel/commit).
     active_stroke_tiles: HashSet<TileCoord>,
+    /// The images that layers show, also ones that only undoing brings back.
+    pub(crate) images: Vec<Weak<EmbeddedImage>>,
     /// Where the last dab of a smear was, on each side of the symmetry ruler.
     smear_from: Vec<Vec2>,
 }
 
 impl Canvas {
-    /// A blank white document. How its colors are mixed and stored stays the
+    /// A document with one empty layer. How its colors are mixed and stored stays the
     /// same for its whole life.
     pub fn new(
         device: &wgpu::Device,
@@ -133,7 +135,6 @@ impl Canvas {
             transform_pipeline,
             thumbnail_pipeline,
             transform,
-            background: CanvasBackground::White,
             cursor: CursorOverlay::default(),
             smudge_engine,
             selection: SelectionMask::new(width, height),
@@ -149,6 +150,7 @@ impl Canvas {
             dirty_tiles: HashSet::new(),
             mask_edited: None,
             active_stroke_tiles: HashSet::new(),
+            images: Vec::new(),
             smear_from: Vec::new(),
         }
     }
@@ -207,9 +209,18 @@ impl Canvas {
         self.dirty_tiles.extend(coords);
     }
 
-    /// Returns true if the active layer can receive brush strokes (raster & unlocked).
+    /// Whether painting can change the active layer: its mask if that is edited, else its pixels.
     pub fn can_paint_active_layer(&self) -> bool {
-        !is_effectively_locked(&self.layers, self.active_layer_idx)
+        match self.target_part() {
+            LayerPart::Pixels => self.can_edit_pixels(),
+            LayerPart::Mask => !is_effectively_locked(&self.layers, self.active_layer_idx),
+        }
+    }
+
+    /// Whether the pixels of the active layer can be changed, whatever part of it is painted on.
+    fn can_edit_pixels(&self) -> bool {
+        self.active_layer().is_raster()
+            && !is_effectively_locked(&self.layers, self.active_layer_idx)
     }
 
     fn layer_order(&self) -> LayerOrder {
@@ -253,10 +264,20 @@ impl Canvas {
 
     /// Adds a new empty sparse raster layer above the active layer (or inside it if active is a folder).
     pub fn add_layer(&mut self, _device: &wgpu::Device, name: &str) -> u32 {
+        self.insert_layer(LayerKind::Raster, SparseTileGrid::new(), name)
+    }
+
+    /// Adds a layer of a kind above the active one, or inside it if that is a folder, with the
+    /// `tiles` that show it.
+    pub(crate) fn insert_layer(&mut self, kind: LayerKind, tiles: SparseTileGrid, name: &str) -> u32 {
         let before = self.layer_order();
         let id = self.next_layer_id;
         self.next_layer_id += 1;
-        let mut layer = Layer::new(id, name.to_string());
+        let mut layer = Layer {
+            kind,
+            tiles,
+            ..Layer::new(id, name.to_string())
+        };
         let insert_idx = if let Some(active) = self.layers.get(self.active_layer_idx) {
             if active.is_folder() {
                 layer.parent_id = Some(active.id);
@@ -391,7 +412,7 @@ impl Canvas {
             clones.push(Layer {
                 id: new_id,
                 name,
-                kind: src.kind,
+                kind: src.kind.clone(),
                 parent_id: new_parent,
                 visible: src.visible,
                 opacity: src.opacity,
@@ -425,8 +446,6 @@ impl Canvas {
         if self.layers[index].is_folder() || self.layers[index - 1].is_folder() {
             return false;
         }
-        self.hydrate_layer(index, device, queue);
-        self.hydrate_layer(index - 1, device, queue);
         if is_effectively_locked(&self.layers, index - 1) {
             return false;
         }
@@ -434,6 +453,15 @@ impl Canvas {
         let before = self.layer_order();
         // Both masks become part of the pixels; undo brings back the layers with them.
         let upper_with_mask = self.layers[index].clone();
+        self.hydrate_layer(index, device, queue);
+        // Below, a tile of one color stays one where nothing is put on it
+        self.hydrate(index - 1, false, device, queue);
+        // Whatever it was, pixels are what it is now
+        let lower = &mut self.layers[index - 1];
+        let lower_kind = (!lower.is_raster()).then(|| KindChange {
+            layer_id: lower.id,
+            kind: std::mem::replace(&mut lower.kind, LayerKind::Raster),
+        });
         self.bake_mask(index, device, queue);
         self.layers[index].mask = None;
         let lower = &self.layers[index - 1];
@@ -497,6 +525,7 @@ impl Canvas {
                 detached: vec![upper_with_mask],
             }),
             mask: lower_mask,
+            kind: lower_kind,
             tiles: Some(lower_change),
             ..Default::default()
         });
@@ -641,6 +670,9 @@ impl Canvas {
         if index == self.active_layer_idx && self.is_editing_mask() {
             return self.hide_all();
         }
+        if !self.layers[index].is_raster() {
+            return false;
+        }
         let coords: Vec<TileCoord> = self.layers[index].tiles.coords().collect();
         if coords.is_empty() {
             return false;
@@ -690,7 +722,7 @@ impl Canvas {
 
     pub fn toggle_layer_alpha_lock(&mut self, index: usize) {
         if let Some(layer) = self.layers.get_mut(index) {
-            if !layer.is_folder() {
+            if layer.is_raster() {
                 layer.alpha_lock = !layer.alpha_lock;
             }
         }
@@ -1330,6 +1362,36 @@ impl Canvas {
         false
     }
 
+    /// The color of a tile that only one layer is on, in one color. It needs no texture.
+    fn lone_color(&self, coord: TileCoord) -> Option<[f32; 4]> {
+        if self.scratch.tiles.contains(coord) {
+            return None;
+        }
+        let mut lone = None;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let opacity = effective_opacity(&self.layers, i);
+            if layer.is_folder() || !effective_visibility(&self.layers, i) || opacity <= 0.001 {
+                continue;
+            }
+            let Some(slot) = layer.tiles.get_slot(coord) else {
+                continue;
+            };
+            let TileSlot::Solid(color) = slot else {
+                return None;
+            };
+            let shows = match layer.hiding().and_then(|mask| mask.get_slot(coord)) {
+                None => 1.0,
+                Some(TileSlot::Solid(hidden)) => 1.0 - hidden[3],
+                Some(_) => return None,
+            };
+            // Whatever way it is blended, over nothing it is itself
+            if layer.clip_to_below || lone.replace(color.map(|c| c * opacity * shows)).is_some() {
+                return None;
+            }
+        }
+        lone
+    }
+
     /// Re-composites the given tile coordinates into `self.composite_tiles`.
     fn update_composite_tiles(
         &mut self,
@@ -1345,7 +1407,10 @@ impl Canvas {
         let mut to_blend = Vec::new();
         for &coord in coords {
             self.dirty_tiles.remove(&coord);
-            if self.tile_has_content(coord) {
+            if let Some(color) = self.lone_color(coord) {
+                let old = self.composite_tiles.insert_slot(coord, TileSlot::Solid(color));
+                self.tile_pool.release_slot_opt(old);
+            } else if self.tile_has_content(coord) {
                 self.composite_tiles
                     .make_writable(coord, device, encoder, &mut self.tile_pool);
                 to_blend.push(coord);
@@ -1401,9 +1466,9 @@ impl Canvas {
             .collect();
         self.update_composite_tiles(device, queue, encoder, &dirty_visible);
 
-        let visible_tiles: Vec<(TileCoord, &TileTexture)> = visible_coords
+        let visible_tiles: Vec<(TileCoord, &TileSlot)> = visible_coords
             .iter()
-            .filter_map(|&c| self.composite_tiles.get(c).map(|t| (c, t.as_ref())))
+            .filter_map(|&c| Some((c, self.composite_tiles.get_slot(c)?)))
             .collect();
 
         let cursor_opt = if self.cursor.visible {
@@ -1430,7 +1495,6 @@ impl Canvas {
             display_view,
             &visible_tiles,
             &self.transform,
-            self.background,
             cursor_opt,
             self.shows_ants().then_some(&ants),
             self.handles.as_ref(),
@@ -1459,11 +1523,7 @@ impl Canvas {
             self.update_composite_tiles(device, queue, encoder, &dirty_all);
         }
 
-        let all_tiles: Vec<(TileCoord, &TileTexture)> = self
-            .composite_tiles
-            .iter()
-            .map(|(c, t)| (c, t.as_ref()))
-            .collect();
+        let all_tiles: Vec<(TileCoord, &TileSlot)> = self.composite_tiles.iter_slots().collect();
 
         let cw = self.width as f32;
         let ch = self.height as f32;
@@ -1487,7 +1547,6 @@ impl Canvas {
             thumb_view,
             &all_tiles,
             &thumb_transform,
-            self.background,
             None,
             None,
             None,
@@ -1508,19 +1567,29 @@ impl Canvas {
     ) -> Vec<LayerThumbnail> {
         let reduction = reduction(self.width, self.height, max_size);
         let mut borrowed: Vec<Arc<TileTexture>> = Vec::new();
+        // One tile for all that are the same color
+        let mut solids: Vec<([f32; 4], Arc<TileTexture>)> = Vec::new();
         let mut layers = Vec::with_capacity(parts.len());
         for &(index, part) in parts {
             let mut tiles = Vec::new();
             let grid = self.layers[index].grid(part);
             for (coord, slot) in grid.into_iter().flat_map(|grid| grid.iter_slots()) {
-                let tile = if let TileSlot::Gpu(tile) = slot {
+                let known = match slot {
+                    TileSlot::Gpu(tile) => Some(tile),
+                    TileSlot::Solid(color) => solids.iter().find(|(c, _)| c == color).map(|(_, t)| t),
+                    TileSlot::Compressed(_) => None,
+                };
+                let tile = if let Some(tile) = known {
                     tile.clone()
                 } else {
                     // Put away: brought back for as long as it takes
                     let bytes = self.read_slot_raw(device, queue, slot);
                     let tile = Arc::new(self.tile_pool.acquire_uninitialized(device));
                     tile.upload(queue, self.pixel_format, &bytes);
-                    borrowed.push(tile.clone());
+                    match slot {
+                        TileSlot::Solid(color) => solids.push((*color, tile.clone())),
+                        _ => borrowed.push(tile.clone()),
+                    }
                     tile
                 };
                 tiles.push((coord, tile));
@@ -1532,7 +1601,7 @@ impl Canvas {
             .thumbnail_pipeline
             .render(device, queue, &layers, size, reduction);
         drop(layers);
-        for tile in borrowed {
+        for tile in borrowed.into_iter().chain(solids.into_iter().map(|(_, tile)| tile)) {
             self.tile_pool.release(tile);
         }
         thumbnails
@@ -1565,7 +1634,8 @@ impl Canvas {
         self.transform.pan = view_center - screen_at_zero;
     }
 
-    /// Samples the displayed sRGB color `[r, g, b, a]` at canvas pixel `pos` (composited over background).
+    /// The straight sRGB color `[r, g, b, a]` of the picture at canvas pixel `pos`; without alpha
+    /// where nothing is.
     pub fn sample_color_at(
         &mut self,
         device: &wgpu::Device,
@@ -1573,7 +1643,7 @@ impl Canvas {
         pos: Vec2,
     ) -> [f32; 4] {
         if self.width == 0 || self.height == 0 {
-            return [0.0, 0.0, 0.0, 1.0];
+            return [0.0; 4];
         }
         let x = (pos.x.round() as i64).clamp(0, (self.width - 1) as i64) as u32;
         let y = (pos.y.round() as i64).clamp(0, (self.height - 1) as i64) as u32;
@@ -1588,9 +1658,10 @@ impl Canvas {
         }
 
         let space = self.pixel_format.blend_space;
-        let background = self.background.working_at(space, x, y);
-        let Some(tile) = self.composite_tiles.get(coord) else {
-            return space.leave(background);
+        let tile = match self.composite_tiles.get_slot(coord) {
+            Some(TileSlot::Gpu(tile)) => tile,
+            Some(TileSlot::Solid(color)) => return space.leave(*color),
+            _ => return [0.0; 4],
         };
 
         let local_x = x % TILE_SIZE;
@@ -1646,10 +1717,10 @@ impl Canvas {
                     .decode(&view[..self.pixel_format.bytes_per_pixel()])[0];
                 drop(view);
                 staging_buf.unmap();
-                return space.leave(over(pixel, background));
+                return space.leave(pixel);
             }
         }
-        space.leave(background)
+        [0.0; 4]
     }
 
     /// The working values of a stored tile, wherever it is kept.
@@ -1737,7 +1808,7 @@ impl Canvas {
             .flat_map(move |y| (0..w).map(move |x| ((y * TILE_SIZE + x) as usize, ox + x, oy + y)))
     }
 
-    /// Exports the flattened composite canvas as sRGB RGBA8 pixels (with canvas background applied).
+    /// Exports the flattened composite canvas as straight sRGB RGBA8 pixels.
     pub fn export_preview_pixels(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
         self.hydrate_visible_layers(device, queue);
         // Ensure every occupied dirty tile is composited
@@ -1760,19 +1831,6 @@ impl Canvas {
         }
 
         let mut out = vec![0u8; (self.width * self.height * 4) as usize];
-        // Pre-fill with background color
-        match self.background {
-            CanvasBackground::White => out.fill(255),
-            CanvasBackground::Checkerboard => {}
-            CanvasBackground::Solid(_) => {
-                let space = self.pixel_format.blend_space;
-                let px = space.leave_u8(self.background.working_at(space, 0, 0));
-                for chunk in out.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&px);
-                }
-            }
-        }
-
         let coords: Vec<TileCoord> = self.composite_tiles.coords().collect();
         let space = self.pixel_format.blend_space;
         for coord in coords {
@@ -1781,12 +1839,8 @@ impl Canvas {
             };
             let pixels = self.slot_pixels(device, queue, slot);
             for (at, x, y) in self.tile_area(coord) {
-                let shown = match self.background {
-                    CanvasBackground::Checkerboard => pixels[at],
-                    background => over(pixels[at], background.working_at(space, x, y)),
-                };
                 let idx = ((y * self.width + x) * 4) as usize;
-                out[idx..idx + 4].copy_from_slice(&space.leave_u8(shown));
+                out[idx..idx + 4].copy_from_slice(&space.leave_u8(pixels[at]));
             }
         }
         out
@@ -1987,7 +2041,7 @@ impl Canvas {
         self.edit_area(device, queue, coords, |_, _, _| deleted)
     }
 
-    /// Reads an RGBA8 buffer without paper backdrop for Flood Fill / Magic Wand boundary detection.
+    /// Reads an RGBA8 buffer for Flood Fill / Magic Wand boundary detection.
     fn read_reference_rgba(
         &mut self,
         device: &wgpu::Device,
@@ -2024,8 +2078,9 @@ impl Canvas {
         }
     }
 
-    /// Composites visible raster layers (optionally filtered to `only_indices`) onto transparent
-    /// black and returns RGBA8 sRGB pixels — completely independent of White/Checker/Dark backdrop.
+    /// Composites visible layers (optionally filtered to `only_indices`) onto transparent
+    /// black and returns RGBA8 sRGB pixels. A fill layer that shows everywhere is left out: it has
+    /// no edge to stop at, and over it, edges of its color would not be found.
     fn read_visible_layers_rgba_no_bg(
         &mut self,
         device: &wgpu::Device,
@@ -2036,6 +2091,9 @@ impl Canvas {
         let mut active_indices = Vec::new();
         for (i, l) in self.layers.iter().enumerate() {
             if l.is_folder() || !effective_visibility(&self.layers, i) {
+                continue;
+            }
+            if matches!(l.kind, LayerKind::Fill { .. }) && l.hiding().is_none() {
                 continue;
             }
             if let Some(filter) = only_indices {
@@ -2154,8 +2212,14 @@ impl Canvas {
 
     /// Starts an interactive Transform Session (`Ctrl+T`) on the active raster layer
     /// (lifting only pixels inside the active selection if a selection exists).
+    ///
+    /// On an image or text layer it is where that is that changes, whatever is selected: the
+    /// session's `params` begin with that.
     pub fn begin_transform(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        if self.transform_session.is_some() || !self.can_paint_active_layer() {
+        if self.begin_placing(device, queue) {
+            return true;
+        }
+        if self.transform_session.is_some() || !self.can_edit_pixels() {
             return false;
         }
         let idx = self.active_layer_idx;
@@ -2216,10 +2280,9 @@ impl Canvas {
             original_tiles,
             base,
             cutout,
-            cutout_x: min_x,
-            cutout_y: min_y,
-            cutout_w,
-            cutout_h,
+            is_placing: false,
+            corner: Vec2::new(min_x as f32, min_y as f32),
+            size: Vec2::new(cutout_w as f32, cutout_h as f32),
             canvas_w: self.width,
             canvas_h: self.height,
             params: TransformParams::default(),
@@ -2258,6 +2321,7 @@ impl Canvas {
             .collect();
         // What is at a tile without the lifted pixels
         let below = |coord: TileCoord| match session.base.get(&coord) {
+            _ if session.is_placing => None,
             Some(base) => base.clone(),
             None => match original.get(&coord) {
                 Some(TileSlot::Gpu(tile)) => Some(tile.clone()),
@@ -2318,6 +2382,10 @@ impl Canvas {
         let Some(session) = self.transform_session.take() else {
             return false;
         };
+        if session.is_placing {
+            self.commit_placing(device, queue, session);
+            return true;
+        }
         // What is selected goes along with its pixels.
         let selection = self.selection.active.then(|| {
             let moved = self.selection.transformed(session.map());
@@ -2377,7 +2445,7 @@ impl Canvas {
     ) -> bool {
         if self.filter_session.is_some()
             || self.transform_session.is_some()
-            || !self.can_paint_active_layer()
+            || !self.can_edit_pixels()
         {
             return false;
         }
@@ -2652,8 +2720,9 @@ impl Canvas {
     // Phase 6: Document Reset & Lossless 16-bit Tile Serialization Helpers
     // -------------------------------------------------------------------------
 
-    /// Resets the canvas to a fresh blank document of `(width, height)` at `dpi` with `background`,
-    /// its colors mixed and stored as `pixel_format` says.
+    /// Resets the canvas to a fresh blank document of `(width, height)` at `dpi`: an empty layer,
+    /// over a fill layer if there is a `background` (straight sRGB). Its colors are
+    /// mixed and stored as `pixel_format` says.
     #[allow(clippy::too_many_arguments)]
     pub fn reset_document(
         &mut self,
@@ -2662,7 +2731,7 @@ impl Canvas {
         width: u32,
         height: u32,
         dpi: u32,
-        background: CanvasBackground,
+        background: Option<[f32; 4]>,
         pixel_format: PixelFormat,
     ) {
         let w = width.clamp(16, 8192);
@@ -2674,6 +2743,7 @@ impl Canvas {
         self.scratch.clear(&mut self.tile_pool);
         self.active_stroke_tiles.clear();
         self.mask_edited = None;
+        self.images.clear();
         for layer in self.layers.drain(..) {
             layer.release(&mut self.tile_pool);
         }
@@ -2693,10 +2763,15 @@ impl Canvas {
         self.width = w;
         self.height = h;
         self.dpi = dpi.clamp(72, 1200);
-        self.background = background;
-        self.layers.push(Layer::new(1, "Layer 1".into()));
-        self.active_layer_idx = 0;
-        self.next_layer_id = 2;
+        self.next_layer_id = 1;
+        let background = background.map(|color| ("Background", LayerKind::Fill { color }));
+        for (name, kind) in background.into_iter().chain([("Layer 1", LayerKind::Raster)]) {
+            let layer = self.new_layer(device, queue, self.next_layer_id, kind, name);
+            self.dirty_tiles.extend(layer.tiles.coords());
+            self.layers.push(layer);
+            self.next_layer_id += 1;
+        }
+        self.active_layer_idx = self.layers.len() - 1;
         self.smudge_engine = ColorSmudgeEngine::new(w, h, self.pixel_format.blend_space);
         self.selection = SelectionMask::new(w, h);
         self.selection_draft = None;

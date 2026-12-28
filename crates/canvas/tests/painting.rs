@@ -7,7 +7,7 @@ use laminis_brush::{
     builtin_tip_textures,
 };
 use laminis_canvas::{
-    BrushPreviewer, Canvas, FillSettings, Gradient, GradientKind, LayerPart, PixelFormat, SelectionMask, SelectionMode, StrokeStyle, TILE_SIZE, TileCoord, TileSlot, TransformParams,
+    BrushPreviewer, Canvas, Direction, FillReference, FillSettings, Gradient, GradientKind, LayerKind, LayerPart, PixelFormat, Placement, SelectionMask, SelectionMode, SetText, StrokeStyle, TILE_SIZE, Text, TileCoord, TileSlot, TransformParams, Writing, families,
 };
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
@@ -536,9 +536,8 @@ impl Doc {
         std::array::from_fn(|c| f32::from(pixels[at + c]) / 255.0)
     }
 
-    /// A pixel of the whole picture on a transparent background.
+    /// A pixel of the whole picture.
     fn seen(&mut self, x: u32, y: u32) -> [f32; 4] {
-        self.canvas.background = laminis_canvas::CanvasBackground::Checkerboard;
         self.canvas.mark_all_occupied_dirty();
         let pixels = self.canvas.export_preview_pixels(&self.device, &self.queue);
         let at = ((y * self.canvas.width + x) * 4) as usize;
@@ -783,7 +782,7 @@ fn a_transform_takes_the_selection_along_and_undo_brings_it_back() {
     assert_eq!(frame.transform_point2(Vec2::ONE), to);
     assert!(!canvas.shows_ants());
 
-    let params = TransformParams { tx: 30.0, ty: -20.0, scale_x: 2.0, scale_y: -1.0, rotation: 0.0 };
+    let params = TransformParams { tx: 30.0, ty: -20.0, scale_x: 2.0, scale_y: -1.0, ..Default::default() };
     canvas.update_transform(device, queue, params);
     assert!(canvas.commit_transform(device, queue));
     let moved = middle + Vec2::new(30.0, -20.0);
@@ -900,4 +899,448 @@ fn the_outline_is_found_near_it_only() {
     }
     // Zoomed out it reaches far, and not every pixel is looked at.
     assert!(near(&mask, 100.0, 60.0, 90.0));
+}
+
+/// Where nothing is painted in these tests, and another tile than the strokes are on.
+const ASIDE: (u32, u32) = (10, 10);
+
+#[test]
+fn a_fill_layer_is_one_color_and_is_not_painted_on() {
+    for mut doc in Doc::all() {
+        doc.canvas.add_fill_layer("fill", GREEN);
+        doc.assert_color(1, GREEN);
+        assert_near(doc.seen(ASIDE.0, ASIDE.1), GREEN, "filled");
+        assert!(!doc.canvas.can_paint_active_layer());
+        doc.paint(RED);
+        assert!(!doc.canvas.clear_layer(1));
+        assert!(!doc.canvas.clear_selected_pixels(&doc.device, &doc.queue));
+        assert!(!doc.canvas.begin_transform(&doc.device, &doc.queue));
+        doc.assert_color(1, GREEN);
+
+        assert!(!doc.canvas.set_fill_color(0, BLUE, false), "not a fill layer");
+        assert!(!doc.canvas.set_fill_color(1, GREEN, false), "nothing to change");
+        assert!(doc.canvas.set_fill_color(1, BLUE, false));
+        assert_near(doc.seen(ASIDE.0, ASIDE.1), BLUE, "another color");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_near(doc.seen(ASIDE.0, ASIDE.1), GREEN, "undone");
+        assert_eq!(doc.canvas.layers[1].kind, LayerKind::Fill { color: GREEN });
+        assert!(doc.canvas.redo(&doc.device, &doc.queue));
+        doc.assert_color(1, BLUE);
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_eq!(doc.canvas.layers.len(), 1);
+        assert_near(doc.seen(ASIDE.0, ASIDE.1), NOTHING, "never added");
+    }
+}
+
+#[test]
+fn a_mask_of_a_fill_layer_is_painted_on() {
+    for mut doc in Doc::all() {
+        doc.canvas.add_fill_layer("fill", GREEN);
+        doc.select(0.0, 0.0, 100.0, 100.0);
+        assert!(doc.canvas.add_mask(&doc.device, &doc.queue));
+        doc.canvas.deselect(&doc.device, &doc.queue);
+        assert_near(doc.seen(50, 50), GREEN, "selected");
+        assert_near(doc.seen(AT as u32, AT as u32), NOTHING, "not selected");
+        doc.paint(RED);
+        assert_near(doc.seen(AT as u32, AT as u32), GREEN, "shown by painting");
+        // The mask can not become part of what has no pixels, until it has
+        assert!(!doc.canvas.apply_mask(&doc.device, &doc.queue));
+        assert!(doc.canvas.rasterize_layer(1));
+        assert!(doc.canvas.apply_mask(&doc.device, &doc.queue));
+        assert_near(doc.at(1, 50, 50), GREEN, "kept");
+        assert_near(doc.at(1, 150, 50), NOTHING, "gone");
+    }
+}
+
+#[test]
+fn a_rasterized_layer_is_painted_on_and_undo_makes_it_a_fill_again() {
+    for mut doc in Doc::all() {
+        doc.canvas.add_fill_layer("fill", GREEN);
+        assert!(doc.canvas.rasterize_layer(1));
+        assert!(!doc.canvas.rasterize_layer(1));
+        doc.paint(RED);
+        doc.assert_color(1, RED);
+        assert_near(doc.at(1, ASIDE.0, ASIDE.1), GREEN, "beside the stroke");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        doc.assert_color(1, GREEN);
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_eq!(doc.canvas.layers[1].kind, LayerKind::Fill { color: GREEN });
+    }
+}
+
+#[test]
+fn merging_onto_a_fill_layer_makes_it_pixels() {
+    for mut doc in Doc::all() {
+        let format = doc.canvas.pixel_format();
+        let size = TILE_SIZE * 2;
+        doc.canvas.reset_document(&doc.device, &doc.queue, size, size, 72, Some(GREEN), format);
+        assert_eq!(doc.canvas.active_layer_idx, 1);
+        doc.paint(RED);
+        assert!(doc.canvas.merge_down(&doc.device, &doc.queue, 1));
+        assert!(doc.canvas.layers[0].is_raster());
+        doc.assert_color(0, RED);
+        assert_near(doc.at(0, ASIDE.0, ASIDE.1), GREEN, "the fill");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_eq!(doc.canvas.layers[0].kind, LayerKind::Fill { color: GREEN });
+        doc.assert_color(0, GREEN);
+        doc.assert_color(1, RED);
+    }
+}
+
+#[test]
+fn a_fill_layer_fills_a_canvas_of_another_size() {
+    for mut doc in Doc::all() {
+        doc.canvas.add_fill_layer("fill", GREEN);
+        let (device, queue) = (&doc.device, &doc.queue);
+        // Tiles that were cut off by the edge, and ones that were not there
+        assert!(doc.canvas.resize_canvas(device, queue, 700, 600, IVec2::new(100, 50)));
+        for (x, y) in [(0, 0), (120, 60), (699, 599)] {
+            assert_near(doc.seen(x, y), GREEN, "resized");
+        }
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_eq!(doc.canvas.width, TILE_SIZE * 2);
+        assert_eq!(doc.canvas.layers[1].tiles.len(), 4);
+        assert_near(doc.seen(511, 511), GREEN, "undone");
+    }
+}
+
+#[test]
+fn a_fill_layer_is_no_edge_for_the_bucket() {
+    for mut doc in Doc::all() {
+        // Red lines on a red background: only without it are they found
+        doc.canvas.add_fill_layer("fill", RED);
+        assert!(doc.canvas.reorder_layer(1, 0));
+        doc.canvas.select_layer(1);
+        doc.select(100.0, 0.0, 110.0, 512.0);
+        doc.fill_all(RED);
+        doc.canvas.deselect(&doc.device, &doc.queue);
+        doc.canvas.add_layer(&doc.device, "color");
+        let settings = FillSettings {
+            reference: FillReference::AllVisibleLayers,
+            ..Default::default()
+        };
+        let at = Vec2::new(50.0, 50.0);
+        assert!(doc.canvas.flood_fill(&doc.device, &doc.queue, at, BLUE, &settings));
+        assert_near(doc.at(2, 50, 50), BLUE, "this side of the line");
+        assert_near(doc.at(2, 300, 50), NOTHING, "the other side");
+    }
+}
+
+#[test]
+fn picking_a_color_is_one_step() {
+    for mut doc in Doc::all() {
+        doc.canvas.add_fill_layer("fill", GREEN);
+        // From nothing: the first color is on tiles there were none of
+        assert!(doc.canvas.set_fill_color(1, NOTHING, false));
+        assert!(doc.canvas.set_fill_color(1, RED, false));
+        assert!(doc.canvas.set_fill_color(1, NOTHING, true));
+        assert!(doc.canvas.set_fill_color(1, BLUE, true));
+        assert_eq!(doc.canvas.history.undo_len(), 3);
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_near(doc.seen(ASIDE.0, ASIDE.1), NOTHING, "as before picking");
+        // What was undone meanwhile is not continued
+        assert!(doc.canvas.set_fill_color(1, RED, true));
+        assert_eq!(doc.canvas.history.undo_len(), 3);
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_near(doc.seen(ASIDE.0, ASIDE.1), GREEN, "the first color");
+    }
+}
+
+impl Doc {
+    /// A layer with an image of `width` by `height` pixels, red on its left half and blue on the
+    /// other, in the middle of the canvas.
+    fn add_image(&mut self, width: u32, height: u32) {
+        let pixel = |n: u32| match n % width < width / 2 {
+            true => [255, 0, 0, 255],
+            false => [0, 0, 255, 255],
+        };
+        let rgba: Vec<u8> = (0..width * height).flat_map(pixel).collect();
+        let file = format!("{width} {height}").into_bytes().into();
+        let image = self.canvas.embed_image(&self.device, &self.queue, width, height, &rgba, file);
+        self.canvas.add_image_layer(&self.device, &self.queue, "image", image.unwrap(), None);
+    }
+
+    fn placement(&self, layer: usize) -> Placement {
+        *self.canvas.layers[layer].kind.placement().expect("an image or text")
+    }
+}
+
+#[test]
+fn an_image_layer_shows_its_image_exactly_and_is_not_painted_on() {
+    for mut doc in Doc::all() {
+        // An odd side too: still on whole pixels
+        doc.add_image(100, 31);
+        let (left, top) = (206, 241);
+        assert_near(doc.at(1, left, top), RED, "the first pixel");
+        assert_near(doc.at(1, left - 1, top), NOTHING, "beside it");
+        assert_near(doc.at(1, left, top - 1), NOTHING, "above it");
+        assert_near(doc.at(1, 255, 250), RED, "left of the middle");
+        assert_near(doc.at(1, 256, 250), BLUE, "right of the middle");
+        assert_near(doc.at(1, left + 99, top + 30), BLUE, "the last pixel");
+        assert_near(doc.at(1, left + 100, top + 31), NOTHING, "beyond it");
+        assert!(!doc.canvas.can_paint_active_layer());
+        assert!(!doc.canvas.clear_layer(1));
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_eq!(doc.canvas.layers.len(), 1);
+    }
+}
+
+#[test]
+fn an_image_larger_than_the_canvas_is_made_to_fit() {
+    for mut doc in Doc::all() {
+        doc.add_image(2048, 1024);
+        assert_eq!(doc.placement(1).scale, Vec2::splat(0.25));
+        assert_near(doc.at(1, 0, 256), RED, "the left edge");
+        assert_near(doc.at(1, 511, 256), BLUE, "the right edge");
+        assert_near(doc.at(1, 100, 128), RED, "the upper edge");
+        assert_near(doc.at(1, 100, 127), NOTHING, "above it");
+    }
+}
+
+#[test]
+fn an_image_made_small_and_large_again_is_as_it_was() {
+    for mut doc in Doc::all() {
+        doc.add_image(200, 100);
+        let was = doc.canvas.read_layer_pixels(1, &doc.device, &doc.queue);
+        let tiles = |doc: &Doc| doc.canvas.layers[1].tiles.len();
+        for scale in [0.02, 1.0] {
+            let (device, queue) = (&doc.device, &doc.queue);
+            assert!(doc.canvas.begin_transform(device, queue));
+            let start = doc.canvas.transform_session.as_ref().unwrap().params;
+            let params = TransformParams { scale_x: scale, scale_y: scale, ..start };
+            doc.canvas.update_transform(device, queue, params);
+            assert!(doc.canvas.commit_transform(device, queue));
+            assert_eq!(doc.placement(1).scale, Vec2::splat(scale));
+        }
+        assert_eq!(doc.canvas.read_layer_pixels(1, &doc.device, &doc.queue), was);
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_eq!(doc.placement(1).scale, Vec2::splat(0.02));
+        assert_near(doc.at(1, 200, 256), NOTHING, "small again");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_eq!(doc.canvas.read_layer_pixels(1, &doc.device, &doc.queue), was);
+
+        // Off to one side nothing is left in the tiles it was in
+        let (device, queue) = (&doc.device, &doc.queue);
+        assert!(doc.canvas.begin_transform(device, queue));
+        let start = doc.canvas.transform_session.as_ref().unwrap().params;
+        let aside = TransformParams { tx: -150.0, ty: -150.0, ..start };
+        doc.canvas.update_transform(device, queue, aside);
+        assert_eq!(tiles(&doc), 1);
+        assert!(doc.canvas.cancel_transform());
+        assert_eq!(doc.canvas.read_layer_pixels(1, &doc.device, &doc.queue), was);
+        // Applied where it was, it is no step
+        let steps = doc.canvas.history.undo_len();
+        assert!(doc.canvas.begin_transform(&doc.device, &doc.queue));
+        assert!(doc.canvas.commit_transform(&doc.device, &doc.queue));
+        assert_eq!(doc.canvas.history.undo_len(), steps);
+    }
+}
+
+#[test]
+fn a_transform_of_an_image_leaves_the_selection() {
+    let Some(mut doc) = Doc::all().into_iter().next() else {
+        return;
+    };
+    doc.add_image(200, 100);
+    doc.select(0.0, 0.0, 30.0, 30.0);
+    let selected = doc.canvas.selection.bounds();
+    let (device, queue) = (&doc.device, &doc.queue);
+    assert!(doc.canvas.begin_transform(device, queue));
+    let start = doc.canvas.transform_session.as_ref().unwrap().params;
+    let quarter = TransformParams { rotation: std::f32::consts::FRAC_PI_2, ..start };
+    doc.canvas.update_transform(device, queue, quarter);
+    assert!(doc.canvas.commit_transform(device, queue));
+    assert_eq!(doc.canvas.selection.bounds(), selected);
+    assert_near(doc.at(1, 256, 170), RED, "the left half is up");
+    assert_near(doc.at(1, 256, 340), BLUE, "the right half is down");
+}
+
+#[test]
+fn placing_an_image_is_one_step_and_a_rasterized_one_stays_as_it_looks() {
+    for mut doc in Doc::all() {
+        doc.add_image(200, 100);
+        let was = doc.placement(1);
+        for (n, turned) in [0.2, 0.4, 0.6].into_iter().enumerate() {
+            let placement = Placement { rotation: turned, ..was };
+            assert!(doc.canvas.place_layer(&doc.device, &doc.queue, 1, placement, n > 0));
+        }
+        let shown = doc.canvas.read_layer_pixels(1, &doc.device, &doc.queue);
+        assert!(doc.canvas.rasterize_layer(1));
+        assert_eq!(doc.canvas.read_layer_pixels(1, &doc.device, &doc.queue), shown);
+        doc.paint(GREEN);
+        doc.assert_color(1, GREEN);
+        for _ in 0..3 {
+            assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        }
+        assert_eq!(doc.placement(1), was);
+        assert_near(doc.at(1, 157, 207), RED, "upright again");
+    }
+}
+
+#[test]
+fn an_image_goes_along_with_the_size_of_the_canvas() {
+    for mut doc in Doc::all() {
+        doc.add_image(200, 100);
+        let was = doc.placement(1);
+        let (device, queue) = (&doc.device, &doc.queue);
+        assert!(doc.canvas.resize_canvas(device, queue, 700, 600, IVec2::new(100, 50)));
+        assert_eq!(doc.placement(1).center, was.center + Vec2::new(100.0, 50.0));
+        assert_near(doc.at(1, 256, 256), RED, "moved along");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_eq!(doc.placement(1), was);
+        assert_near(doc.at(1, 256, 256), BLUE, "undone");
+
+        let (device, queue) = (&doc.device, &doc.queue);
+        assert!(doc.canvas.resize_image(device, queue, 1024, 512, 72));
+        assert_eq!(doc.placement(1).scale, Vec2::new(2.0, 1.0));
+        assert_near(doc.at(1, 313, 256), RED, "twice as wide");
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert!(doc.canvas.redo(&doc.device, &doc.queue));
+        assert_eq!(doc.placement(1).scale, Vec2::new(2.0, 1.0));
+    }
+}
+
+#[test]
+fn the_same_image_is_there_once() {
+    let Some(mut doc) = Doc::all().into_iter().next() else {
+        return;
+    };
+    doc.add_image(20, 20);
+    doc.add_image(20, 20);
+    assert!(doc.canvas.duplicate_layer(2));
+    let images: Vec<_> = doc.canvas.layers[1..]
+        .iter()
+        .map(|layer| match &layer.kind {
+            LayerKind::Image { image, .. } => image.clone(),
+            _ => panic!("not an image layer"),
+        })
+        .collect();
+    assert_eq!(images.len(), 3);
+    assert!(images.iter().all(|image| std::sync::Arc::ptr_eq(image, &images[0])));
+}
+
+/// Text that needs no particular font: skipped without any.
+fn written(content: &str) -> Option<Text> {
+    let text = Text { content: content.into(), size: 40.0, color: RED, ..Text::default() };
+    (!families().is_empty()).then_some(text)
+}
+
+fn text_of(kind: &LayerKind) -> &Text {
+    match kind {
+        LayerKind::Text { text, .. } => text.text(),
+        _ => panic!("not a text layer"),
+    }
+}
+
+#[test]
+fn text_is_typed_as_one_step_and_begins_where_it_did() {
+    for mut doc in Doc::all() {
+        let Some(text) = written("■") else { return };
+        // How wide a character is depends on the font
+        let wide = |content: &str| SetText::new(Text { content: content.into(), ..text.clone() }).size().x;
+        let step = wide("■■") - wide("■");
+        let nth = |n: f32| (100.0 + (n - 0.5) * step) as u32;
+        let (device, queue) = (&doc.device, &doc.queue);
+        doc.canvas.add_text_layer(device, queue, "text", text.clone(), Vec2::new(100.0, 100.0));
+        assert_near(doc.at(1, nth(1.0), 102), RED, "the first character");
+        assert!(!doc.canvas.can_paint_active_layer());
+        for (n, content) in ["■■", "■■■", "■■■■"].into_iter().enumerate() {
+            let text = Text { content: content.into(), ..text.clone() };
+            assert!(doc.canvas.set_text(&doc.device, &doc.queue, 1, text, n > 0));
+        }
+        assert_near(doc.at(1, nth(1.0), 102), RED, "still there");
+        assert_near(doc.at(1, nth(4.0), 102), RED, "the last character");
+        assert_eq!(doc.canvas.text_layer_at(Vec2::new(nth(3.0) as f32, 100.0)), Some(1));
+        assert_eq!(doc.canvas.text_layer_at(Vec2::new(200.0, 200.0)), None);
+        assert!(doc.canvas.undo(&doc.device, &doc.queue));
+        assert_eq!(text_of(&doc.canvas.layers[1].kind).content, "■");
+        assert_near(doc.at(1, nth(4.0), 102), NOTHING, "not written");
+
+        // Down the page it goes on below, from the same corner
+        let down = Text { content: "■■■".into(), direction: Direction::Down, ..text };
+        assert!(doc.canvas.set_text(&doc.device, &doc.queue, 1, down, false));
+        assert_near(doc.at(1, 80, 180), RED, "the third below");
+        assert_near(doc.at(1, nth(1.0) + 5, 102), NOTHING, "left of the corner");
+    }
+}
+
+#[test]
+fn text_is_drawn_anew_for_its_size() {
+    let Some(mut doc) = Doc::all().into_iter().next() else {
+        return;
+    };
+    let Some(text) = written("■") else { return };
+    let (device, queue) = (&doc.device, &doc.queue);
+    doc.canvas.add_text_layer(device, queue, "text", Text { size: 10.0, ..text }, Vec2::new(250.0, 256.0));
+    assert!(doc.canvas.begin_transform(device, queue));
+    let start = doc.canvas.transform_session.as_ref().unwrap().params;
+    let large = TransformParams { scale_x: 20.0, scale_y: 20.0, ..start };
+    doc.canvas.update_transform(device, queue, large);
+    assert!(doc.canvas.commit_transform(device, queue));
+    // From nothing to all of it within two pixels: not blurred
+    let soft = (0..512).filter(|&x| {
+        let alpha = doc.canvas.read_layer_pixels(1, device, queue)[(256 * 512 + x) * 4 + 3];
+        alpha > 5 && alpha < 250
+    });
+    assert!(soft.count() <= 4);
+    // It is in larger characters, not a larger picture of them
+    assert_eq!(doc.placement(1).scale, Vec2::ONE);
+    assert_eq!(text_of(&doc.canvas.layers[1].kind).size, 200.0);
+    assert!(doc.canvas.undo(&doc.device, &doc.queue));
+    assert_eq!(text_of(&doc.canvas.layers[1].kind).size, 10.0);
+    assert!(doc.canvas.rasterize_layer(1));
+}
+
+#[test]
+fn a_box_of_text_is_made_wider_from_the_side_that_is_held() {
+    let Some(mut doc) = Doc::all().into_iter().next() else {
+        return;
+    };
+    let Some(text) = written("■ ■ ■ ■") else { return };
+    let (device, queue) = (&doc.device, &doc.queue);
+    doc.canvas.add_text_layer(device, queue, "text", text, Vec2::new(100.0, 100.0));
+    // By its left side: the right one stays
+    let held = Vec2::new(1.0, 0.0);
+    let corner = doc.canvas.object_frame(1).unwrap().transform_point2(held);
+    for (n, length) in [150.0, 90.0].into_iter().enumerate() {
+        assert!(doc.canvas.set_line_length(device, queue, 1, length, (held, corner), n > 0));
+        let frame = doc.canvas.object_frame(1).unwrap();
+        assert!(frame.transform_point2(held).distance(corner) < 0.01);
+        assert!((frame.matrix2.x_axis.x - length).abs() <= 3.0);
+    }
+    assert_eq!(doc.canvas.object_at(corner + Vec2::new(-10.0, 10.0)), Some(1));
+    assert_eq!(doc.canvas.object_at(corner + Vec2::new(10.0, 10.0)), None);
+    assert!(doc.canvas.undo(&doc.device, &doc.queue));
+    assert_eq!(text_of(&doc.canvas.layers[1].kind).line_length, None, "one step");
+    doc.canvas.toggle_layer_locked(1);
+    assert_eq!(doc.canvas.object_frame(1), None);
+}
+
+#[test]
+fn what_is_composed_is_shown_but_not_part_of_the_text() {
+    let Some(mut doc) = Doc::all().into_iter().next() else {
+        return;
+    };
+    let Some(text) = written("■■") else { return };
+    let (device, queue) = (&doc.device, &doc.queue);
+    doc.canvas.add_text_layer(device, queue, "text", text, Vec2::new(100.0, 100.0));
+    let was = doc.canvas.read_layer_pixels(1, device, queue);
+    let kind = doc.canvas.layers[1].kind.clone();
+    let steps = doc.canvas.history.undo_len();
+    let origin = |doc: &Doc| match &doc.canvas.layers[1].kind {
+        LayerKind::Text { text, placement } => text.origin(placement),
+        _ => panic!("not text"),
+    };
+    let before = origin(&doc);
+    assert!(!doc.canvas.show_writing(device, queue, 1, Some(Writing { byte: 3, composed: "" })), "the same");
+    assert!(doc.canvas.show_writing(device, queue, 1, Some(Writing { byte: 3, composed: "■■" })));
+    assert_ne!(doc.canvas.read_layer_pixels(1, device, queue), was);
+    assert_eq!(text_of(&doc.canvas.layers[1].kind).content, "■■");
+    assert!(origin(&doc).distance(before) < 1e-3);
+    assert!(doc.canvas.show_writing(device, queue, 1, None));
+    assert_eq!(doc.canvas.read_layer_pixels(1, device, queue), was);
+    assert_eq!(doc.canvas.layers[1].kind, kind);
+    assert_eq!(doc.canvas.history.undo_len(), steps);
 }

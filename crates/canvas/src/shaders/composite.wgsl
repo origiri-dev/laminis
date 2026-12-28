@@ -1,6 +1,6 @@
 // Canvas presentation shaders:
-// 1. `vs_bg` / `fs_bg`: the paper, checkerboard or solid background.
-// 2. `vs_tile` / `fs_tile`: the composited tiles over the background, on working
+// 1. `vs_bg` / `fs_bg`: the checkerboard that shows where nothing is.
+// 2. `vs_tile` / `fs_tile`: the composited tiles over the checkerboard, on working
 //    values, then converted to sRGB for the screen.
 
 // Whether stored colors are finer than the screen's 8 bits, so rounding them
@@ -11,10 +11,9 @@ struct DisplayUniforms {
     canvas_size: vec2<f32>,
     viewport_size: vec2<f32>,
     view_proj: mat4x4<f32>,
-    // The background's color and the other color of its checkerboard, as
-    // working values.
-    bg_color: vec4<f32>,
-    bg_other: vec4<f32>,
+    // The two colors of the checkerboard, as working values.
+    checker: vec4<f32>,
+    checker_other: vec4<f32>,
 };
 
 struct TileDrawUniforms {
@@ -22,6 +21,8 @@ struct TileDrawUniforms {
     tile_extent: vec2<f32>,
     tile_uv_max: vec2<f32>,
     _pad: vec2<f32>,
+    // The color of a tile that is one color; its texture is transparent.
+    solid: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_disp: DisplayUniforms;
@@ -29,9 +30,9 @@ struct TileDrawUniforms {
 @group(1) @binding(1) var t_tile: texture_2d<f32>;
 @group(1) @binding(2) var s_tile: sampler;
 
-fn background_at(canvas_pixel: vec2<f32>) -> vec3<f32> {
+fn checkerboard_at(canvas_pixel: vec2<f32>) -> vec3<f32> {
     let cell = floor(canvas_pixel / 16.0);
-    return select(u_disp.bg_other.rgb, u_disp.bg_color.rgb, (cell.x + cell.y) % 2.0 == 0.0);
+    return select(u_disp.checker_other.rgb, u_disp.checker.rgb, (cell.x + cell.y) % 2.0 == 0.0);
 }
 
 fn present(working: vec3<f32>, frag_xy: vec2<f32>) -> vec4<f32> {
@@ -66,7 +67,7 @@ fn vs_bg(@builtin(vertex_index) vid: u32) -> CanvasVertexOut {
 
 @fragment
 fn fs_bg(in: CanvasVertexOut) -> @location(0) vec4<f32> {
-    return present(background_at(in.canvas_pixel), in.clip_pos.xy);
+    return present(checkerboard_at(in.canvas_pixel), in.clip_pos.xy);
 }
 
 @vertex
@@ -87,7 +88,7 @@ fn vs_tile(@builtin(vertex_index) vid: u32) -> CanvasVertexOut {
 
 @fragment
 fn fs_tile(in: CanvasVertexOut) -> @location(0) vec4<f32> {
-    let comp = textureSample(t_tile, s_tile, in.tile_uv);
+    let comp = textureSample(t_tile, s_tile, in.tile_uv) + u_tile.solid;
     let rest = 1.0 - clamp(comp.a, 0.0, 1.0);
-    return present(comp.rgb + background_at(in.canvas_pixel) * rest, in.clip_pos.xy);
+    return present(comp.rgb + checkerboard_at(in.canvas_pixel) * rest, in.clip_pos.xy);
 }

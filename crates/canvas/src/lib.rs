@@ -20,11 +20,14 @@ pub mod flood_fill;
 pub mod guides;
 mod handles;
 pub mod history;
+mod image;
 pub mod layer;
 mod mask;
+mod object;
 pub mod preview;
 mod resize;
 mod retouch;
+mod text;
 pub mod scratch;
 pub mod selection;
 pub mod smudge;
@@ -36,7 +39,7 @@ pub mod transform_session;
 
 pub use ants::{Ants, AntsStyle, SelectionDraft};
 pub use canvas::Canvas;
-pub use composite_pipeline::{CanvasBackground, CompositePipeline, CursorOverlay};
+pub use composite_pipeline::{CompositePipeline, CursorOverlay};
 pub use dab_pipeline::DabPipeline;
 pub use filter::{FilterKind, FilterParams, FilterPipeline, FilterSession};
 pub use flood_fill::{FillReference, FillSettings};
@@ -47,6 +50,7 @@ pub use guides::{
 };
 pub use handles::{HandleBox, HandleStyle};
 pub use history::HistoryManager;
+pub use image::{EmbeddedImage, Placement};
 pub use laminis_color::{BlendMode, BlendSpace, PixelFormat, Precision};
 pub use fill::{Gradient, GradientKind};
 pub use layer::{Layer, LayerKind, LayerMask, LayerMetadata, LayerPart};
@@ -54,6 +58,8 @@ pub use preview::BrushPreviewer;
 pub use scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
 pub use selection::{SelectionMask, SelectionMode};
 pub use smudge::ColorSmudgeEngine;
+pub use laminis_text::{Align, Direction, Layout, Place, Text, default_family, families, has_family, weights};
+pub use text::{SetText, Writing};
 pub use thumbnail::LayerThumbnail;
 pub use tile::{
     CompressedTile, SparseTileGrid, TILE_SIZE, TileCoord, TilePool,

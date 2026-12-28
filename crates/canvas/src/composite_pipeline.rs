@@ -5,7 +5,7 @@ use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
-use laminis_color::{BLEND_WGSL, BlendMode, BlendSpace, COLOR_WGSL, PixelFormat, Precision};
+use laminis_color::{BLEND_WGSL, BlendMode, COLOR_WGSL, PixelFormat, Precision};
 
 use crate::ants::{Ants, AntsPipeline};
 use crate::guides::CanvasGuides;
@@ -19,47 +19,8 @@ use crate::transform::CanvasTransform;
 
 const UNIFORM_STRIDE: usize = 256;
 
-/// Canvas paper/backdrop display style.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum CanvasBackground {
-    /// Clean opaque white illustration paper.
-    White,
-    /// Classic transparency checkerboard.
-    Checkerboard,
-    /// Custom sRGB solid color `[r, g, b, a]`.
-    Solid([f32; 4]),
-}
-
-impl Default for CanvasBackground {
-    fn default() -> Self {
-        Self::White
-    }
-}
-
-impl CanvasBackground {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::White => "White",
-            Self::Checkerboard => "Checker",
-            Self::Solid(_) => "Dark",
-        }
-    }
-
-    /// Its two colors in sRGB; they differ only for a checkerboard.
-    fn colors(self) -> [[f32; 3]; 2] {
-        match self {
-            Self::White => [[1.0; 3]; 2],
-            Self::Checkerboard => [[0.95; 3], [0.82; 3]],
-            Self::Solid([r, g, b, _]) => [[r, g, b]; 2],
-        }
-    }
-
-    /// The working value of the background at pixel `(x, y)`.
-    pub fn working_at(self, space: BlendSpace, x: u32, y: u32) -> [f32; 4] {
-        let [r, g, b] = self.colors()[((x / 16 + y / 16) % 2) as usize];
-        space.enter([r, g, b, 1.0])
-    }
-}
+/// The grays, in sRGB, of the checkerboard shown where the picture is transparent.
+const CHECKERBOARD: [f32; 2] = [0.95, 0.82];
 
 /// Screen-space GPU brush cursor overlay state.
 #[derive(Clone, Copy, Debug, Default)]
@@ -99,8 +60,8 @@ struct DisplayUniforms {
     canvas_size: [f32; 2],
     viewport_size: [f32; 2],
     view_proj: [f32; 16],
-    bg_color: [f32; 4],
-    bg_other: [f32; 4],
+    checker: [f32; 4],
+    checker_other: [f32; 4],
 }
 
 #[repr(C)]
@@ -110,6 +71,7 @@ struct TileDrawUniforms {
     tile_extent: [f32; 2],
     tile_uv_max: [f32; 2],
     _pad: [f32; 2],
+    solid: [f32; 4],
 }
 
 #[repr(C)]
@@ -528,7 +490,7 @@ impl CompositePipeline {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
@@ -1323,8 +1285,8 @@ impl CompositePipeline {
         }
     }
 
-    /// Presents the canvas background, visible composited tiles ,
-    /// and optional GPU brush cursor ring onto `display_view`.
+    /// Presents the visible composited tiles over a checkerboard, and an optional GPU brush
+    /// cursor ring, onto `display_view`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_display(
         &mut self,
@@ -1332,24 +1294,22 @@ impl CompositePipeline {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         display_view: &wgpu::TextureView,
-        visible_tiles: &[(TileCoord, &TileTexture)],
+        visible_tiles: &[(TileCoord, &TileSlot)],
         transform: &CanvasTransform,
-        background: CanvasBackground,
         cursor: Option<&CursorOverlay>,
         ants: Option<&Ants>,
         handles: Option<&HandleBox>,
         guides: Option<&CanvasGuides>,
     ) {
-        let [bg_color, bg_other] = background.colors().map(|[r, g, b]| {
-            self.pixel_format.blend_space.enter([r, g, b, 1.0])
-        });
+        let [checker, checker_other] =
+            CHECKERBOARD.map(|c| self.pixel_format.blend_space.enter([c, c, c, 1.0]));
 
         let disp_u = DisplayUniforms {
             canvas_size: [transform.canvas_size.x, transform.canvas_size.y],
             viewport_size: [transform.viewport_size.x, transform.viewport_size.y],
             view_proj: transform.view_projection_matrix().to_cols_array(),
-            bg_color,
-            bg_other,
+            checker,
+            checker_other,
         };
         queue.write_buffer(&self.display_uniform_buf, 0, bytemuck::bytes_of(&disp_u));
 
@@ -1367,7 +1327,7 @@ impl CompositePipeline {
         let canvas_h = transform.canvas_size.y;
         if !visible_tiles.is_empty() {
             let mut staging = vec![0u8; visible_tiles.len() * UNIFORM_STRIDE];
-            for (i, (coord, _)) in visible_tiles.iter().enumerate() {
+            for (i, (coord, slot)) in visible_tiles.iter().enumerate() {
                 let (ox, oy) = coord.pixel_origin();
                 let ox_f = ox as f32;
                 let oy_f = oy as f32;
@@ -1378,6 +1338,10 @@ impl CompositePipeline {
                     tile_extent: [extent_x, extent_y],
                     tile_uv_max: [extent_x / TILE_SIZE as f32, extent_y / TILE_SIZE as f32],
                     _pad: [0.0; 2],
+                    solid: match slot {
+                        TileSlot::Solid(color) => *color,
+                        _ => [0.0; 4],
+                    },
                 };
                 let bytes = bytemuck::bytes_of(&u);
                 let start = i * UNIFORM_STRIDE;
@@ -1407,7 +1371,11 @@ impl CompositePipeline {
         };
         let tile_bgs: Vec<wgpu::BindGroup> = visible_tiles
             .iter()
-            .map(|(_, tile)| {
+            .map(|(_, slot)| {
+                let view = match slot {
+                    TileSlot::Gpu(tile) => &tile.view,
+                    _ => &self.empty_tile_view,
+                };
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Display Tile BG"),
                     layout: &self.display_tile_bgl,
@@ -1422,7 +1390,7 @@ impl CompositePipeline {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&tile.view),
+                            resource: wgpu::BindingResource::TextureView(view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
@@ -1505,7 +1473,7 @@ impl CompositePipeline {
             multiview_mask: None,
         });
 
-        // 1. Canvas paper/checkerboard background
+        // 1. The checkerboard
         rpass.set_pipeline(&self.bg_pipeline);
         rpass.set_bind_group(0, &self.display_global_bg, &[]);
         rpass.draw(0..6, 0..1);

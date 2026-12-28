@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use laminis_canvas::tile::{TILE_PIXELS, tiles_for_rect};
-use laminis_canvas::{Canvas, CanvasBackground, Layer, LayerMask, LayerPart, SparseTileGrid, TILE_SIZE, TileCoord};
+use laminis_canvas::{Canvas, Layer, LayerMask, LayerPart, SparseTileGrid, TILE_SIZE, TileCoord};
 use laminis_color::PixelFormat;
 use laminis_psd::{Area, Content, Document, Mask, Pixels};
 
@@ -12,8 +12,8 @@ use crate::error::{ProjectError, Result};
 /// The longest side of a canvas.
 const LONGEST: u32 = 8192;
 
-/// The layers of a canvas as they are, with folders and masks. The paper
-/// under them is no layer.
+/// The layers of a canvas as they are, with folders and masks; what is no
+/// pixels becomes those it shows.
 pub fn canvas_to_psd_document(canvas: &Canvas, device: &wgpu::Device, queue: &wgpu::Queue) -> Document {
     // A folder comes after what is in it, so its layers wait for it here.
     let mut waiting: Vec<(Option<u32>, laminis_psd::Layer)> = Vec::new();
@@ -117,7 +117,7 @@ pub fn load_psd_into_canvas(
         return Err(ProjectError::InvalidProject(message));
     }
     let (dpi, format) = (document.dpi.round() as u32, PixelFormat::default());
-    canvas.reset_document(device, queue, width, height, dpi, CanvasBackground::White, format);
+    canvas.reset_document(device, queue, width, height, dpi, None, format);
     // The blank layer it begins with has no tiles to give back.
     canvas.layers.clear();
     canvas.next_layer_id = 1;

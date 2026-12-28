@@ -67,11 +67,12 @@ impl Canvas {
         true
     }
 
-    /// Takes the mask off the active layer together with what it hides.
+    /// Takes the mask off the active layer together with what it hides. Only a raster layer can
+    /// lose a part of itself.
     pub fn apply_mask(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let idx = self.active_layer_idx;
         let layer = &self.layers[idx];
-        if layer.mask.is_none() || is_effectively_locked(&self.layers, idx) {
+        if layer.mask.is_none() || !layer.is_raster() || is_effectively_locked(&self.layers, idx) {
             return false;
         }
         let coords: Vec<TileCoord> = layer

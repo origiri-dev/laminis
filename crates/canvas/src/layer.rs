@@ -1,14 +1,72 @@
-//! Sparse-tile raster & folder layer definitions, attributes, and 14 W3C blend modes.
+//! Layer kinds and their attributes, in sparse tiles, and 14 W3C blend modes.
 
+use std::sync::Arc;
+
+use glam::Vec2;
 use laminis_color::BlendMode;
 
+use crate::image::{EmbeddedImage, Placement};
+use crate::text::SetText;
 use crate::tile::{SparseTileGrid, TilePool};
 
-/// Distinguishes a paintable raster layer from an organizational folder group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a layer is.
+///
+/// Only a raster layer is its tiles. The tiles of any other but a folder show what the kind says,
+/// and are made anew whenever that or the canvas's size changes: they are not painted on.
+#[derive(Clone, Debug, PartialEq)]
 pub enum LayerKind {
     Raster,
     Folder { expanded: bool },
+    /// One color everywhere, straight sRGB.
+    Fill { color: [f32; 4] },
+    /// An image that is part of the document.
+    Image {
+        image: Arc<EmbeddedImage>,
+        placement: Placement,
+    },
+    Text {
+        text: Arc<SetText>,
+        placement: Placement,
+    },
+}
+
+impl LayerKind {
+    /// Where it is, for one that is somewhere.
+    pub fn placement(&self) -> Option<&Placement> {
+        match self {
+            Self::Image { placement, .. } | Self::Text { placement, .. } => Some(placement),
+            Self::Raster | Self::Folder { .. } | Self::Fill { .. } => None,
+        }
+    }
+
+    pub(crate) fn placement_mut(&mut self) -> Option<&mut Placement> {
+        match self {
+            Self::Image { placement, .. } | Self::Text { placement, .. } => Some(placement),
+            Self::Raster | Self::Folder { .. } | Self::Fill { .. } => None,
+        }
+    }
+
+    /// The same somewhere else. Text that is made larger evenly has larger characters instead.
+    pub(crate) fn placed(mut self, at: Placement) -> Self {
+        if let Some(placement) = self.placement_mut() {
+            *placement = at;
+        }
+        if let Self::Text { text, placement } = &self
+            && let Some((text, placement)) = text.sized(placement)
+        {
+            return Self::Text { text: text.into(), placement };
+        }
+        self
+    }
+
+    /// How large it is without its placement.
+    pub fn own_size(&self) -> Option<Vec2> {
+        match self {
+            Self::Image { image, .. } => Some(image.size()),
+            Self::Text { text, .. } => Some(text.size()),
+            Self::Raster | Self::Folder { .. } | Self::Fill { .. } => None,
+        }
+    }
 }
 
 impl Default for LayerKind {
@@ -54,7 +112,7 @@ pub struct LayerMetadata {
     pub mask_enabled: Option<bool>,
 }
 
-/// A single raster or folder layer backed by sparse `256 × 256` GPU tiles.
+/// A single layer of any kind, backed by sparse `256 × 256` GPU tiles.
 ///
 /// Unpainted tiles and folder nodes occupy zero GPU memory.
 #[derive(Clone)]
@@ -112,6 +170,11 @@ impl Layer {
         matches!(self.kind, LayerKind::Folder { .. })
     }
 
+    /// Whether its pixels can be painted on.
+    pub fn is_raster(&self) -> bool {
+        matches!(self.kind, LayerKind::Raster)
+    }
+
     pub fn is_expanded(&self) -> bool {
         matches!(self.kind, LayerKind::Folder { expanded: true })
     }
@@ -162,7 +225,7 @@ impl Layer {
         LayerMetadata {
             id: self.id,
             name: self.name.clone(),
-            kind: self.kind,
+            kind: self.kind.clone(),
             parent_id: self.parent_id,
             visible: self.visible,
             opacity: self.opacity,
@@ -224,7 +287,8 @@ pub fn effective_opacity(layers: &[Layer], index: usize) -> f32 {
     op.clamp(0.0, 1.0)
 }
 
-/// Returns true if the layer cannot be painted on (is a folder, is locked, or has a locked ancestor).
+/// Returns true if nothing about the layer's looks can be changed (is a folder, is locked, or has a
+/// locked ancestor).
 pub fn is_effectively_locked(layers: &[Layer], index: usize) -> bool {
     let Some(layer) = layers.get(index) else {
         return true;

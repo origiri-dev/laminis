@@ -9,6 +9,7 @@ members = [
   "crates/render",
   "crates/render-wgpu",
   "crates/tablet",
+  "crates/text",
 ]
 
 [workspace.package]
@@ -25,10 +26,14 @@ laminis-psd = { path = "crates/psd" }
 laminis-render = { path = "crates/render" }
 laminis-render-wgpu = { path = "crates/render-wgpu" }
 laminis-tablet = { path = "crates/tablet" }
+laminis-text = { path = "crates/text" }
 # --- Crates.io ---
 anyhow = "1"
 bytemuck = { version = "1.21", features = ["derive"] }
 flate2 = "1"
+# These three go together: they share `read-fonts`.
+fontique = "0.12"
+harfrust = "0.12"
 glam = { version = "0.33", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lyon_tessellation = "1.0.23"
@@ -36,9 +41,12 @@ lz4_flex = "0.11"
 octotablet = "0.1"
 pollster = "0.4"
 raw-window-handle = "0.6"
+skrifa = "0.44"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
+unicode-linebreak = "0.1.5"
+unicode-vo = "0.1"
 wgpu = { version = "30", default-features = false, features = ["wgsl"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 

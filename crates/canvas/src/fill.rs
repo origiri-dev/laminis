@@ -7,7 +7,7 @@ use glam::Vec2;
 use laminis_color::{Precision, over};
 
 use crate::canvas::Canvas;
-use crate::layer::{LayerPart, is_effectively_locked};
+use crate::layer::LayerPart;
 use crate::tile::{TileCoord, tiles_for_rect};
 
 /// The form of a gradient.
@@ -154,7 +154,7 @@ impl Canvas {
         edit: impl Fn(u32, u32, [f32; 4]) -> [f32; 4],
     ) -> bool {
         let idx = self.active_layer_idx;
-        if coords.is_empty() || is_effectively_locked(&self.layers, idx) {
+        if coords.is_empty() || !self.can_paint_active_layer() {
             return false;
         }
         let part = self.target_part();

@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 laminis-brush = { workspace = true }
 laminis-color = { workspace = true }
+laminis-text = { workspace = true }
 
 #= Crates.io
 anyhow = { workspace = true }

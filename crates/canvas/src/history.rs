@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use crate::layer::{Layer, LayerMask, LayerPart};
+use crate::layer::{Layer, LayerKind, LayerMask, LayerPart};
 use crate::selection::{SelectionMask, StoredSelection};
 use crate::tile::{SparseTileGrid, TileCoord, TilePool, TileSlot, TileTexture};
 
@@ -57,6 +57,12 @@ pub(crate) struct MaskChange {
     pub mask: Option<LayerMask>,
 }
 
+/// What a layer was. Its tiles are a change of their own.
+pub(crate) struct KindChange {
+    pub layer_id: u32,
+    pub kind: LayerKind,
+}
+
 /// The size the canvas had.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CanvasSize {
@@ -69,6 +75,8 @@ pub(crate) struct CanvasSize {
 pub(crate) struct SizeChange {
     pub size: CanvasSize,
     pub grids: Vec<(u32, LayerPart, SparseTileGrid)>,
+    /// What the layers were that are something else at that size: images have moved.
+    pub kinds: Vec<KindChange>,
 }
 
 /// One undo/redo step: everything to put back.
@@ -77,6 +85,7 @@ pub(crate) struct HistoryEntry {
     pub order: Option<OrderChange>,
     pub size: Option<SizeChange>,
     pub mask: Option<MaskChange>,
+    pub kind: Option<KindChange>,
     pub tiles: Option<TileChange>,
     /// What was selected, where the step changed that.
     pub selection: Option<StoredSelection>,
@@ -94,7 +103,7 @@ pub(crate) struct Document<'a> {
 pub(crate) struct HistoryApplied {
     /// The tiles swapped in one layer.
     pub tiles: Vec<TileCoord>,
-    /// Whether layers or masks were added, removed or moved.
+    /// Whether layers or masks were added, removed or moved, or became another kind.
     pub layers_changed: bool,
     /// The size the canvas has now, if that changed.
     pub size: Option<CanvasSize>,
@@ -156,7 +165,13 @@ impl HistoryEntry {
                     grids.push((id, part, std::mem::replace(now, grid)));
                 }
             }
-            inverse.size = Some(SizeChange { size, grids });
+            let mut kinds = change.kinds;
+            for change in &mut kinds {
+                if let Some(layer) = find(layers, change.layer_id) {
+                    std::mem::swap(&mut layer.kind, &mut change.kind);
+                }
+            }
+            inverse.size = Some(SizeChange { size, grids, kinds });
             applied.size = Some(change.size);
         }
         if let Some(MaskChange { layer_id, mask }) = self.mask
@@ -165,6 +180,15 @@ impl HistoryEntry {
             inverse.mask = Some(MaskChange {
                 layer_id,
                 mask: std::mem::replace(&mut layer.mask, mask),
+            });
+            applied.layers_changed = true;
+        }
+        if let Some(KindChange { layer_id, kind }) = self.kind
+            && let Some(layer) = find(layers, layer_id)
+        {
+            inverse.kind = Some(KindChange {
+                layer_id,
+                kind: std::mem::replace(&mut layer.kind, kind),
             });
             applied.layers_changed = true;
         }
@@ -191,6 +215,7 @@ impl HistoryEntry {
             && self.order.is_none()
             && self.size.is_none()
             && self.mask.is_none()
+            && self.kind.is_none()
             && self.tiles.is_none()
     }
 
@@ -383,6 +408,12 @@ impl HistoryManager {
             }
             gpu_count = gpu_count.saturating_sub(entry.offload(pool, &mut compress_fn));
         }
+    }
+
+    /// Whether the latest step made a layer what it is, and none was undone since.
+    pub(crate) fn ends_with_kind_of(&self, layer_id: u32) -> bool {
+        let last = self.undo_stack.last().and_then(|step| step.kind.as_ref());
+        self.redo_stack.is_empty() && last.is_some_and(|change| change.layer_id == layer_id)
     }
 
     /// Undoes the latest step.

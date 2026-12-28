@@ -1,0 +1,18 @@
+[package]
+name = "laminis-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+laminis-color = { workspace = true }
+laminis-render = { workspace = true }
+
+#= Crates.io
+fontique = { workspace = true }
+glam = { workspace = true }
+harfrust = { workspace = true }
+serde = { workspace = true }
+skrifa = { workspace = true }
+unicode-linebreak = { workspace = true }
+unicode-vo = { workspace = true }

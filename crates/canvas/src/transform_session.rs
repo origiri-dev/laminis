@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use glam::{Affine2, Vec2};
 
-use crate::tile::{TileCoord, TileSlot, TileTexture, tiles_for_rect};
+use crate::image::{Placement, linear, tiles_under};
+use crate::tile::{TileCoord, TileSlot, TileTexture};
 use crate::transform_pipeline::Cutout;
 
 /// Affine transform parameters around the captured region's center pivot.
@@ -18,6 +19,8 @@ pub struct TransformParams {
     pub scale_x: f32,
     pub scale_y: f32,
     pub rotation: f32, // radians
+    /// How far upright sides lean. Only an image that was sized unevenly while turned has any.
+    pub skew: f32,
 }
 
 impl Default for TransformParams {
@@ -28,6 +31,7 @@ impl Default for TransformParams {
             scale_x: 1.0,
             scale_y: 1.0,
             rotation: 0.0,
+            skew: 0.0,
         }
     }
 }
@@ -43,10 +47,12 @@ pub struct TransformSession {
     pub(crate) base: HashMap<TileCoord, Option<Arc<TileTexture>>>,
     /// The lifted pixels.
     pub(crate) cutout: Cutout,
-    pub cutout_x: u32,
-    pub cutout_y: u32,
-    pub cutout_w: u32,
-    pub cutout_h: u32,
+    /// Whether it is where an image or text is that changes. Its size on the canvas counts from its
+    /// own, so what it begins with is no default.
+    pub(crate) is_placing: bool,
+    /// Where the upper left corner of the cutout is without the transform, and its size.
+    pub corner: Vec2,
+    pub size: Vec2,
     pub canvas_w: u32,
     pub canvas_h: u32,
     pub params: TransformParams,
@@ -59,82 +65,49 @@ pub struct TransformSession {
 impl TransformSession {
     /// Center pivot of the cutout in canvas pixel coordinates.
     pub fn pivot(&self) -> Vec2 {
-        Vec2::new(
-            self.cutout_x as f32 + self.cutout_w as f32 * 0.5,
-            self.cutout_y as f32 + self.cutout_h as f32 * 0.5,
-        )
+        self.corner + self.size * 0.5
     }
 
     /// Takes where something was on the canvas to where it is now.
     pub fn map(&self) -> Affine2 {
-        let TransformParams {
-            tx,
-            ty,
-            scale_x,
-            scale_y,
-            rotation,
-        } = self.params;
-        let pivot = self.pivot();
-        let (scale, moved) = (Vec2::new(scale_x, scale_y), Vec2::new(tx, ty));
-        Affine2::from_scale_angle_translation(scale, rotation, pivot + moved)
-            * Affine2::from_translation(-pivot)
+        let p = self.params;
+        let moved = Vec2::new(p.tx, p.ty);
+        let sized = linear(Vec2::new(p.scale_x, p.scale_y), p.rotation, p.skew);
+        Affine2::from_mat2_translation(sized, self.pivot() + moved)
+            * Affine2::from_translation(-self.pivot())
     }
 
     /// The box around the cutout: takes the unit square to where it is now.
     pub fn frame(&self) -> Affine2 {
-        let size = Vec2::new(self.cutout_w as f32, self.cutout_h as f32);
-        let corner = Vec2::new(self.cutout_x as f32, self.cutout_y as f32);
-        self.map() * Affine2::from_scale_angle_translation(size, 0.0, corner)
+        self.map() * Affine2::from_scale_angle_translation(self.size, 0.0, self.corner)
     }
 
-    /// The box `(min_x, min_y, max_x, max_y)` on the canvas the transformed
-    /// cutout lies in.
-    pub fn transformed_bounds(&self) -> (u32, u32, u32, u32) {
-        let p = self.pivot();
-        let hw = self.cutout_w as f32 * 0.5;
-        let hh = self.cutout_h as f32 * 0.5;
-        let (sin_r, cos_r) = self.params.rotation.sin_cos();
-
-        let mut min = Vec2::INFINITY;
-        let mut max = Vec2::NEG_INFINITY;
-        for (lx, ly) in [(-hw, -hh), (hw, -hh), (-hw, hh), (hw, hh)] {
-            let sx = lx * self.params.scale_x;
-            let sy = ly * self.params.scale_y;
-            let corner = Vec2::new(
-                sx * cos_r - sy * sin_r + p.x + self.params.tx,
-                sx * sin_r + sy * cos_r + p.y + self.params.ty,
-            );
-            min = min.min(corner);
-            max = max.max(corner);
+    /// Where the image or text is now, if it is one that is transformed.
+    pub(crate) fn placement(&self) -> Placement {
+        let p = self.params;
+        Placement {
+            center: self.pivot() + Vec2::new(p.tx, p.ty),
+            scale: Vec2::new(p.scale_x, p.scale_y),
+            rotation: p.rotation,
+            skew: p.skew,
         }
-
-        let clamp = |v: f32, size: u32| v.clamp(0.0, size as f32) as u32;
-        (
-            clamp(min.x.floor() - 1.0, self.canvas_w),
-            clamp(min.y.floor() - 1.0, self.canvas_h),
-            clamp(max.x.ceil() + 1.0, self.canvas_w),
-            clamp(max.y.ceil() + 1.0, self.canvas_h),
-        )
     }
 
     /// Takes canvas pixels to those of the cutout; `None` if it has no size.
     pub(crate) fn back(&self) -> Option<Affine2> {
-        let scale = Vec2::new(self.params.scale_x, self.params.scale_y).abs();
-        let corner = Vec2::new(self.cutout_x as f32, self.cutout_y as f32);
-        (scale.min_element() >= 1e-4)
-            .then(|| Affine2::from_translation(-corner) * self.map().inverse())
+        back_to_pixels(self.map() * Affine2::from_translation(self.corner), self.size, &self.cutout)
     }
 
     /// The tiles the transformed cutout lies on.
     pub fn landing_tiles(&self) -> Vec<TileCoord> {
-        let (x0, y0, x1, y1) = self.transformed_bounds();
-        tiles_for_rect(
-            x0 as f32,
-            y0 as f32,
-            x1 as f32,
-            y1 as f32,
-            self.canvas_w,
-            self.canvas_h,
-        )
+        tiles_under(self.frame(), self.canvas_w, self.canvas_h)
     }
+}
+
+/// Takes canvas pixels to those of `cutout`, by what takes a thing of `size` to the canvas: the
+/// cutout may have fewer pixels than that. `None` where it leaves nothing of it.
+pub(crate) fn back_to_pixels(onto: Affine2, size: Vec2, cutout: &Cutout) -> Option<Affine2> {
+    let sides = Vec2::new(onto.matrix2.x_axis.length(), onto.matrix2.y_axis.length());
+    let seen = sides.min_element() >= 1e-4 && onto.matrix2.determinant() != 0.0;
+    seen.then(|| Affine2::from_scale(cutout.size() / size) * onto.inverse())
 }
