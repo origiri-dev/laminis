@@ -433,12 +433,22 @@ dependencies = [
  "image",
  "laminis-canvas",
  "laminis-color",
+ "laminis-psd",
  "pollster",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "wgpu",
  "zip",
+]
+
+[[package]]
+name = "laminis-psd"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "laminis-color",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

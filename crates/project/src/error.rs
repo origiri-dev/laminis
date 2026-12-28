@@ -14,6 +14,9 @@ pub enum ProjectError {
     #[error("Image encoding/decoding error: {0}")]
     Image(#[from] image::ImageError),
 
+    #[error("PSD error: {0}")]
+    Psd(#[from] laminis_psd::PsdError),
+
     #[error("Invalid OpenRaster format: {0}")]
     InvalidOra(String),
 
