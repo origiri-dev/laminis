@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use glam::Vec2;
+use glam::{IVec2, Vec2};
 use laminis_brush::{BrushEffect, BrushSettings, DabInstance};
 use laminis_color::{BlendMode, PixelFormat, over};
 
@@ -25,7 +25,7 @@ use crate::layer::{
 };
 use crate::retouch::{RetouchDab, RetouchTiles, dab_reach};
 use crate::scratch::{ScratchBuffer, StrokeBlendMode, StrokeStyle};
-use crate::selection::{SelectionMask, SelectionMode};
+use crate::selection::{SelectionMask, SelectionMode, StoredSelection};
 use crate::smudge::ColorSmudgeEngine;
 use crate::thumbnail::{LayerThumbnail, ThumbnailPipeline, reduction};
 use crate::tile::{
@@ -72,6 +72,8 @@ pub struct Canvas {
     pub handles: Option<HandleBox>,
     /// A selection being dragged, outlined as the selected one is.
     pub selection_draft: Option<SelectionDraft>,
+    /// How far the selection is dragged: its outline is shown there.
+    pub selection_offset: Option<Vec2>,
     pub ants_style: AntsStyle,
     pub ants_time: f32,
     pub transform_session: Option<TransformSession>,
@@ -137,6 +139,7 @@ impl Canvas {
             selection: SelectionMask::new(width, height),
             handles: None,
             selection_draft: None,
+            selection_offset: None,
             ants_style: AntsStyle::default(),
             ants_time: 0.0,
             transform_session: None,
@@ -1130,7 +1133,12 @@ impl Canvas {
             return false;
         };
         if let Some(size) = applied.size {
+            // Another size begins without a selection; this one had its own.
+            let selection = std::mem::replace(&mut self.selection, SelectionMask::new(0, 0));
             self.set_size(size, device, queue);
+            if applied.selection_changed {
+                self.selection = selection;
+            }
         }
         if applied.selection_changed {
             self.sync_selection_gpu(device, queue);
@@ -1407,11 +1415,11 @@ impl Canvas {
         let ants = Ants {
             style: self.ants_style,
             time: self.ants_time,
-            // While its pixels are transformed the box says where they are.
             mask: self
                 .dab_pipeline
                 .active_selection_view()
-                .filter(|_| self.transform_session.is_none()),
+                .filter(|_| self.shows_selected()),
+            offset: self.selection_offset.unwrap_or_default(),
             draft: self.selection_draft.as_ref(),
         };
 
@@ -1863,9 +1871,39 @@ impl Canvas {
         }
     }
 
+    /// While its pixels are transformed a box says where they are, unless they
+    /// are only moved along with it.
+    fn shows_selected(&self) -> bool {
+        self.selection.active && (self.transform_session.is_none() || self.selection_offset.is_some())
+    }
+
     /// Whether there is an outline of a selection to keep moving.
     pub fn shows_ants(&self) -> bool {
-        self.selection.active && self.transform_session.is_none() || self.selection_draft.is_some()
+        self.shows_selected() || self.selection_draft.is_some()
+    }
+
+    /// Changes what is selected, as one undo step if it is another then.
+    fn change_selection(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        change: impl FnOnce(&mut SelectionMask),
+    ) {
+        let before = self.selection.clone();
+        change(&mut self.selection);
+        if self.selection == before {
+            return;
+        }
+        self.record(HistoryEntry {
+            selection: Some(StoredSelection::of(&before)),
+            ..Default::default()
+        });
+        self.sync_selection_gpu(device, queue);
+    }
+
+    /// Moves what is selected, but none of the pixels in it.
+    pub fn move_selection(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, by: IVec2) {
+        self.change_selection(device, queue, |selection| *selection = selection.moved(by));
     }
 
     pub fn select_rect(
@@ -1876,8 +1914,7 @@ impl Canvas {
         p1: Vec2,
         mode: SelectionMode,
     ) {
-        self.selection.select_rect(p0, p1, mode);
-        self.sync_selection_gpu(device, queue);
+        self.change_selection(device, queue, |selection| selection.select_rect(p0, p1, mode));
     }
 
     pub fn select_ellipse(
@@ -1888,8 +1925,7 @@ impl Canvas {
         p1: Vec2,
         mode: SelectionMode,
     ) {
-        self.selection.select_ellipse(p0, p1, mode);
-        self.sync_selection_gpu(device, queue);
+        self.change_selection(device, queue, |selection| selection.select_ellipse(p0, p1, mode));
     }
 
     pub fn select_lasso(
@@ -1899,8 +1935,7 @@ impl Canvas {
         points: &[Vec2],
         mode: SelectionMode,
     ) {
-        self.selection.select_lasso(points, mode);
-        self.sync_selection_gpu(device, queue);
+        self.change_selection(device, queue, |selection| selection.select_lasso(points, mode));
     }
 
     pub fn select_magic_wand(
@@ -1918,24 +1953,21 @@ impl Canvas {
             return;
         }
         let ref_rgba = self.read_reference_rgba(device, queue, reference);
-        self.selection
-            .select_magic_wand(&ref_rgba, x as u32, y as u32, tolerance, mode);
-        self.sync_selection_gpu(device, queue);
+        self.change_selection(device, queue, |selection| {
+            selection.select_magic_wand(&ref_rgba, x as u32, y as u32, tolerance, mode);
+        });
     }
 
     pub fn select_all(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        self.selection.select_all();
-        self.sync_selection_gpu(device, queue);
+        self.change_selection(device, queue, |selection| selection.select_all());
     }
 
     pub fn deselect(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        self.selection.deselect();
-        self.sync_selection_gpu(device, queue);
+        self.change_selection(device, queue, |selection| selection.deselect());
     }
 
     pub fn invert_selection(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        self.selection.invert();
-        self.sync_selection_gpu(device, queue);
+        self.change_selection(device, queue, |selection| selection.invert());
     }
 
     /// Clears all pixels inside the active selection (or the whole layer if no selection is active)
@@ -2289,7 +2321,7 @@ impl Canvas {
         // What is selected goes along with its pixels.
         let selection = self.selection.active.then(|| {
             let moved = self.selection.transformed(session.map());
-            std::mem::replace(&mut self.selection, moved)
+            StoredSelection::of(&std::mem::replace(&mut self.selection, moved))
         });
         if selection.is_some() {
             self.sync_selection_gpu(device, queue);
@@ -2668,6 +2700,7 @@ impl Canvas {
         self.smudge_engine = ColorSmudgeEngine::new(w, h, self.pixel_format.blend_space);
         self.selection = SelectionMask::new(w, h);
         self.selection_draft = None;
+        self.selection_offset = None;
         self.handles = None;
         self.sync_selection_gpu(device, queue);
 

@@ -51,6 +51,13 @@ impl CanvasTransform {
         self.rotation = 0.0;
     }
 
+    /// Zooms to `zoom`, with what is at `screen` staying there.
+    pub fn zoom_at(&mut self, screen: Vec2, zoom: f32) {
+        let held = self.screen_to_canvas(screen);
+        self.zoom = zoom;
+        self.pan += screen - self.canvas_to_screen(held);
+    }
+
     /// Resets zoom to 100% centered in the viewport.
     pub fn reset_zoom_100(&mut self) {
         self.zoom = 1.0;
@@ -175,6 +182,26 @@ mod tests {
 
         assert!((orig_canvas.x - back_canvas.x).abs() < 1e-3);
         assert!((orig_canvas.y - back_canvas.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn what_is_zoomed_at_stays_where_it_is() {
+        let mut transform = CanvasTransform {
+            canvas_size: Vec2::new(2048.0, 1024.0),
+            viewport_size: Vec2::new(960.0, 640.0),
+            pan: Vec2::new(50.0, -30.0),
+            zoom: 1.5,
+            rotation: 0.4,
+            flip_x: true,
+            flip_y: false,
+        };
+        let at = Vec2::new(200.0, 500.0);
+        let held = transform.screen_to_canvas(at);
+        for zoom in [3.0, 0.2, 12.0] {
+            transform.zoom_at(at, zoom);
+            assert_eq!(transform.zoom, zoom);
+            assert!(transform.canvas_to_screen(held).distance(at) < 0.01);
+        }
     }
 
     #[test]

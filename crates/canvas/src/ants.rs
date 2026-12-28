@@ -83,6 +83,8 @@ pub struct Ants<'a> {
     /// Seconds since the dashes began to move.
     pub time: f32,
     pub mask: Option<&'a wgpu::TextureView>,
+    /// How far from its place the mask's outline is, in canvas pixels.
+    pub offset: Vec2,
     pub draft: Option<&'a SelectionDraft>,
 }
 
@@ -98,6 +100,8 @@ struct Uniforms {
     dash_px: f32,
     shift_px: f32,
     zoom: f32,
+    offset: [f32; 2],
+    _pad: [f32; 2],
 }
 
 pub(crate) struct AntsPipeline {
@@ -243,6 +247,8 @@ impl AntsPipeline {
             dash_px,
             shift_px: (ants.time * style.speed_px).rem_euclid(dash_px * 2.0),
             zoom: transform.zoom.max(1e-4),
+            offset: ants.offset.to_array(),
+            _pad: [0.0; 2],
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
 

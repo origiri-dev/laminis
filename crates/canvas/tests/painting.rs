@@ -1,13 +1,13 @@
 //! Strokes on real layers, and undoing them and what was done to the layers.
 //! Skipped without a GPU adapter.
 
-use glam::Vec2;
+use glam::{IVec2, Vec2};
 use laminis_brush::{
     BrushEffect, BrushLibrary, BrushSettings, DabInstance, builtin_grain_textures,
     builtin_tip_textures,
 };
 use laminis_canvas::{
-    BrushPreviewer, Canvas, FillSettings, Gradient, GradientKind, LayerPart, PixelFormat, SelectionMode, StrokeStyle, TILE_SIZE, TileCoord, TileSlot, TransformParams,
+    BrushPreviewer, Canvas, FillSettings, Gradient, GradientKind, LayerPart, PixelFormat, SelectionMask, SelectionMode, StrokeStyle, TILE_SIZE, TileCoord, TileSlot, TransformParams,
 };
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
@@ -669,7 +669,8 @@ fn a_mask_hides_without_changing_the_layer() {
         doc.canvas.edit_part(LayerPart::Mask);
         assert!(doc.canvas.clear_layer(0));
         assert_near(doc.seen(100, 100), NOTHING, "all hidden");
-        for _ in 0..5 {
+        // Six steps: one of them deselected
+        for _ in 0..6 {
             assert!(doc.canvas.undo(&doc.device, &doc.queue));
         }
         assert!(doc.canvas.layers[0].mask.is_none());
@@ -749,7 +750,8 @@ fn the_canvas_changes_its_size_and_back() {
             assert_near(doc.at(0, width * 3 / 4, height / 2), BLUE, "scaled");
         }
 
-        for _ in 0..4 {
+        // Four sizes, and what was cut to was selected
+        for _ in 0..5 {
             assert!(doc.canvas.undo(&doc.device, &doc.queue));
         }
         assert_eq!((size(&doc), doc.canvas.dpi), ((512, 512), 350));
@@ -842,4 +844,60 @@ fn a_transform_uses_its_tiles_again_and_leaves_none_behind() {
     assert_eq!(coords(canvas), [TileCoord::new(0, 1), TileCoord::new(1, 1)]);
     assert!(canvas.undo(device, queue));
     assert_eq!(coords(canvas), before);
+}
+
+#[test]
+fn what_is_selected_is_undone_step_by_step() {
+    let Some(mut doc) = Doc::all().into_iter().next() else {
+        return;
+    };
+    doc.paint(RED);
+    let (device, queue) = (&doc.device, &doc.queue);
+    let canvas = &mut doc.canvas;
+    let steps = canvas.history.undo_len();
+    let bounds = |canvas: &Canvas| canvas.selection.bounds();
+    let mut was = vec![bounds(canvas)];
+    canvas.select_rect(device, queue, Vec2::splat(10.0), Vec2::splat(60.0), SelectionMode::Replace);
+    was.push(bounds(canvas));
+    canvas.move_selection(device, queue, IVec2::new(-30, 500));
+    assert_eq!(bounds(canvas), Some((0, 510, 30, 512)), "what leaves the canvas is cut off");
+    was.push(bounds(canvas));
+    // Another size of the canvas begins without one.
+    assert!(canvas.resize_canvas(device, queue, 300, 200, IVec2::ZERO));
+    was.push(bounds(canvas));
+    canvas.select_all(device, queue);
+    was.push(bounds(canvas));
+    canvas.deselect(device, queue);
+    was.push(bounds(canvas));
+    // Nothing changes, so there is no step.
+    canvas.deselect(device, queue);
+    canvas.move_selection(device, queue, IVec2::ONE);
+    assert_eq!(canvas.history.undo_len(), steps + 5);
+
+    for (step, before) in was.iter().enumerate().rev().skip(1) {
+        assert_eq!(canvas.history.undoes_selection_only(), step != 2, "{step}");
+        assert!(canvas.undo(device, queue));
+        assert_eq!(bounds(canvas), *before, "undone to {step}");
+    }
+    for (step, after) in was.iter().enumerate().skip(1) {
+        assert_eq!(canvas.history.redoes_selection_only(), step != 3, "{step}");
+        assert!(canvas.redo(device, queue));
+        assert_eq!(bounds(canvas), *after, "redone to {step}");
+    }
+}
+
+#[test]
+fn the_outline_is_found_near_it_only() {
+    let mut mask = SelectionMask::new(200, 100);
+    let near = |mask: &SelectionMask, x: f32, y: f32, radius| mask.has_outline_near(Vec2::new(x, y), radius);
+    assert!(!near(&mask, 50.0, 50.0, 500.0), "nothing is selected");
+    mask.select_rect(Vec2::new(50.0, 20.0), Vec2::new(150.0, 100.0), SelectionMode::Replace);
+    for (x, y) in [(47.0, 50.0), (53.0, 50.0), (100.0, 16.0), (100.0, 99.0), (100.0, 104.0)] {
+        assert!(near(&mask, x, y, 6.0), "{x} {y}");
+    }
+    for (x, y) in [(40.0, 50.0), (60.0, 50.0), (100.0, 50.0), (-20.0, -20.0)] {
+        assert!(!near(&mask, x, y, 6.0), "{x} {y}");
+    }
+    // Zoomed out it reaches far, and not every pixel is looked at.
+    assert!(near(&mask, 100.0, 60.0, 90.0));
 }

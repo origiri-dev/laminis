@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use glam::{Affine2, Vec2};
+use glam::{Affine2, IVec2, Vec2};
 
 /// Boolean combination mode for modifying an existing selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -40,12 +40,44 @@ pub(crate) fn rect_bounds(a: Vec2, b: Vec2) -> (Vec2, Vec2) {
 /// Canvas-resolution 1-channel (`0..=255`) selection mask.
 ///
 /// Allocates zero heap memory when inactive (`!self.active`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionMask {
     pub width: u32,
     pub height: u32,
     pub active: bool,
     pub data: Vec<u8>,
+}
+
+/// A selection put away in the history. Its pixels are mostly alike, so it is
+/// far smaller than a mask.
+#[derive(Clone, Debug)]
+pub(crate) struct StoredSelection {
+    width: u32,
+    height: u32,
+    /// `None` where nothing is selected.
+    compressed: Option<Vec<u8>>,
+}
+
+impl StoredSelection {
+    pub fn of(mask: &SelectionMask) -> Self {
+        Self {
+            width: mask.width,
+            height: mask.height,
+            compressed: mask
+                .active
+                .then(|| lz4_flex::compress_prepend_size(&mask.data)),
+        }
+    }
+
+    pub fn restore(&self) -> SelectionMask {
+        let mut mask = SelectionMask::new(self.width, self.height);
+        let data = self.compressed.as_deref().map(lz4_flex::decompress_size_prepended);
+        if let Some(Ok(data)) = data {
+            mask.data = data;
+            mask.active = true;
+        }
+        mask
+    }
 }
 
 impl SelectionMask {
@@ -141,8 +173,62 @@ impl SelectionMask {
         }
     }
 
+    /// Whether the outline goes by within `radius` of a point of the canvas.
+    pub fn has_outline_near(&self, point: Vec2, radius: f32) -> bool {
+        if !self.active {
+            return false;
+        }
+        let at = |p: Vec2| {
+            let inside = p.x >= 0.0 && p.y >= 0.0;
+            inside && self.data_at(p.x as u32, p.y as u32) >= 128
+        };
+        let here = at(point.floor());
+        // Every pixel close by; far zoomed out, some of them do.
+        let step = (radius / 16.0).max(1.0);
+        let reach = (radius / step).ceil() as i32;
+        (-reach..=reach).any(|y| {
+            (-reach..=reach).any(|x| {
+                let by = Vec2::new(x as f32, y as f32) * step;
+                by.length() <= radius && at((point + by).floor()) != here
+            })
+        })
+    }
+
+    /// 0 also outside of the canvas.
+    fn data_at(&self, x: u32, y: u32) -> u8 {
+        match x < self.width && y < self.height {
+            true => self.data[(y * self.width + x) as usize],
+            false => 0,
+        }
+    }
+
+    /// The selection moved by whole pixels. What leaves the canvas is cut off.
+    pub(crate) fn moved(&self, by: IVec2) -> Self {
+        let mut made = Self::new(self.width, self.height);
+        if !self.active {
+            return made;
+        }
+        made.ensure_buffer();
+        let (width, height) = (self.width as i32, self.height as i32);
+        let (from, to) = (by.x.max(0), (width + by.x.min(0)).max(0));
+        for y in by.y.max(0)..(height + by.y.min(0)).max(0) {
+            if from >= to {
+                break;
+            }
+            let row = |y: i32, x: i32| (y * width + x) as usize;
+            let source = row(y - by.y, from - by.x)..row(y - by.y, to - by.x);
+            made.data[row(y, from)..row(y, to)].copy_from_slice(&self.data[source]);
+        }
+        made.refresh_active();
+        made
+    }
+
     /// The selection with everything in it put where `map` takes it.
     pub(crate) fn transformed(&self, map: Affine2) -> Self {
+        let whole = map.translation.round();
+        if map.abs_diff_eq(Affine2::from_translation(whole), 1e-4) {
+            return self.moved(whole.as_ivec2());
+        }
         let mut made = Self::new(self.width, self.height);
         let Some((left, top, right, bottom)) = self.bounds().filter(|_| map.matrix2.determinant() != 0.0) else {
             return made;

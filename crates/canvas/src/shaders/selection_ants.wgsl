@@ -12,6 +12,9 @@ struct Ants {
     dash_px: f32,
     shift_px: f32,
     zoom: f32,
+    // How far the mask's outline is from its place.
+    offset: vec2<f32>,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Ants;
@@ -43,7 +46,7 @@ fn vs_mask(@builtin(vertex_index) index: u32) -> MaskOut {
     let margin = vec2<f32>(u.width_px / u.zoom);
     let canvas = mix(-margin, u.canvas_size + margin, corners[index]);
     var out: MaskOut;
-    out.position = u.view_proj * vec4<f32>(canvas, 0.0, 1.0);
+    out.position = u.view_proj * vec4<f32>(canvas + u.offset, 0.0, 1.0);
     out.canvas = canvas;
     return out;
 }

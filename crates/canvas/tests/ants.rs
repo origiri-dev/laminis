@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use glam::{Affine2, Vec2};
+use glam::{Affine2, IVec2, Vec2};
 use laminis_canvas::{
     AntsStyle, Canvas, HandleBox, HandleStyle, PixelFormat, SelectionDraft, SelectionMode,
 };
@@ -217,6 +217,26 @@ fn the_outline_of_everything_is_around_the_canvas() {
     assert_eq!(thickness(&screen.outline()), [2, 2]);
     screen.canvas.transform.rotation = 0.6;
     assert!(screen.outline().len() > 4 * 90);
+}
+
+#[test]
+fn a_dragged_selection_is_outlined_where_it_will_be() {
+    let Some(mut screen) = Screen::new() else {
+        return;
+    };
+    screen.canvas.transform.zoom = 3.0;
+    screen.select(Vec2::splat(20.0), Vec2::splat(30.0));
+    screen.canvas.selection_offset = Some(Vec2::new(12.0, -7.0));
+    let dragged = screen.outline();
+    screen.canvas.selection_offset = None;
+    let before = screen.outline();
+    let by = IVec2::new(12, -7);
+    screen.canvas.move_selection(&screen.device, &screen.queue, by);
+    let moved = screen.outline();
+    assert_eq!(dragged, moved);
+    assert_ne!(before, moved);
+    assert!(screen.canvas.undo(&screen.device, &screen.queue));
+    assert_eq!(screen.outline(), before);
 }
 
 #[test]

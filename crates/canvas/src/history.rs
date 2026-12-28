@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use crate::layer::{Layer, LayerMask, LayerPart};
-use crate::selection::SelectionMask;
+use crate::selection::{SelectionMask, StoredSelection};
 use crate::tile::{SparseTileGrid, TileCoord, TilePool, TileSlot, TileTexture};
 
 /// Default cap on total GPU tile handles retained across `undo_stack` before offloading.
@@ -78,8 +78,8 @@ pub(crate) struct HistoryEntry {
     pub size: Option<SizeChange>,
     pub mask: Option<MaskChange>,
     pub tiles: Option<TileChange>,
-    /// What was selected, where the step changed it along with the pixels.
-    pub selection: Option<SelectionMask>,
+    /// What was selected, where the step changed that.
+    pub selection: Option<StoredSelection>,
 }
 
 /// The document a step is applied to.
@@ -121,7 +121,11 @@ impl HistoryEntry {
             size: None,
             selection_changed: self.selection.is_some(),
         };
-        inverse.selection = self.selection.map(|was| std::mem::replace(selection, was));
+        inverse.selection = self.selection.map(|was| {
+            let now = StoredSelection::of(selection);
+            *selection = was.restore();
+            now
+        });
         if let Some(OrderChange { order, detached }) = self.order {
             let now = LayerOrder::of(layers, *active_idx);
             let mut by_id: HashMap<u32, Layer> = layers
@@ -179,6 +183,15 @@ impl HistoryEntry {
             });
         }
         (inverse, applied)
+    }
+
+    /// Whether it changes what is selected and nothing of the picture.
+    fn is_selection_only(&self) -> bool {
+        self.selection.is_some()
+            && self.order.is_none()
+            && self.size.is_none()
+            && self.mask.is_none()
+            && self.tiles.is_none()
     }
 
     /// The whole grids it holds, besides single tiles.
@@ -291,6 +304,16 @@ impl HistoryManager {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    /// Whether undoing changes what is selected and nothing of the picture.
+    pub fn undoes_selection_only(&self) -> bool {
+        self.undo_stack.last().is_some_and(HistoryEntry::is_selection_only)
+    }
+
+    /// The same for redoing.
+    pub fn redoes_selection_only(&self) -> bool {
+        self.redo_stack.last().is_some_and(HistoryEntry::is_selection_only)
     }
 
     pub fn undo_len(&self) -> usize {

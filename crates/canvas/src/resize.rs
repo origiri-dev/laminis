@@ -10,7 +10,7 @@ use laminis_color::PixelFormat;
 use crate::canvas::{Canvas, READBACK_TILES};
 use crate::history::{CanvasSize, HistoryEntry, SizeChange};
 use crate::layer::LayerPart;
-use crate::selection::SelectionMask;
+use crate::selection::{SelectionMask, StoredSelection};
 use crate::smudge::ColorSmudgeEngine;
 use crate::tile::{
     SparseTileGrid, TILE_PIXELS, TILE_SIZE, TileCoord, TileSlot, TileTexture, compress_raw_tile,
@@ -133,6 +133,7 @@ impl Canvas {
         }
         self.record(HistoryEntry {
             size: Some(SizeChange { size: old, grids }),
+            selection: self.selection.active.then(|| StoredSelection::of(&self.selection)),
             ..Default::default()
         });
         self.set_size(new, device, queue);
