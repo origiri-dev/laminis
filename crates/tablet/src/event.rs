@@ -8,6 +8,9 @@ pub enum TabletEvent {
         tool_id: u64,
         kind: StylusToolKind,
         pose: StylusPose,
+        /// Wayland: the address of the `wl_surface` it is over. All positions are
+        /// relative to that until it goes, which it does between windows.
+        surface: Option<usize>,
     },
     /// Stylus left proximity sensing range.
     ProximityOut {
@@ -40,30 +43,47 @@ pub enum TabletEvent {
         button: StylusButton,
         pressed: bool,
     },
+    /// Something on the tablet beside its surface was used.
+    Pad { pad_id: u64, event: PadEvent },
+}
+
+/// What is done with the buttons, rings and strips of a tablet.
+///
+/// Wayland tells of them; Windows Ink does not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PadEvent {
+    /// Buttons are counted from 0.
+    Button { button: u32, pressed: bool },
+    /// A ring was turned by `angle` radians, clockwise above 0.
+    Ring { ring: u32, angle: f32 },
+    /// A finger moved along a strip by a part of its length, down or to the right above 0.
+    Strip { strip: u32, distance: f32 },
 }
 
 impl TabletEvent {
-    /// Returns the tool ID associated with this event.
-    pub fn tool_id(&self) -> u64 {
+    /// Returns the tool ID associated with this event; a pad has none.
+    pub fn tool_id(&self) -> Option<u64> {
         match *self {
             Self::ProximityIn { tool_id, .. }
             | Self::ProximityOut { tool_id, .. }
             | Self::Down { tool_id, .. }
             | Self::Motion { tool_id, .. }
             | Self::Up { tool_id, .. }
-            | Self::Button { tool_id, .. } => tool_id,
+            | Self::Button { tool_id, .. } => Some(tool_id),
+            Self::Pad { .. } => None,
         }
     }
 
-    /// Returns the tool kind associated with this event.
-    pub fn tool_kind(&self) -> StylusToolKind {
+    /// Returns the tool kind associated with this event; a pad has none.
+    pub fn tool_kind(&self) -> Option<StylusToolKind> {
         match *self {
             Self::ProximityIn { kind, .. }
             | Self::ProximityOut { kind, .. }
             | Self::Down { kind, .. }
             | Self::Motion { kind, .. }
             | Self::Up { kind, .. }
-            | Self::Button { kind, .. } => kind,
+            | Self::Button { kind, .. } => Some(kind),
+            Self::Pad { .. } => None,
         }
     }
 
@@ -74,7 +94,7 @@ impl TabletEvent {
             | Self::Down { pose, .. }
             | Self::Motion { pose, .. }
             | Self::Up { pose, .. } => Some(pose),
-            Self::ProximityOut { .. } | Self::Button { .. } => None,
+            Self::ProximityOut { .. } | Self::Button { .. } | Self::Pad { .. } => None,
         }
     }
 }

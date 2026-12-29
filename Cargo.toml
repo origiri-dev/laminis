@@ -4,6 +4,7 @@ members = [
   "crates/brush",
   "crates/canvas",
   "crates/color",
+  "crates/octotablet",
   "crates/project",
   "crates/psd",
   "crates/render",
@@ -27,6 +28,7 @@ laminis-render = { path = "crates/render" }
 laminis-render-wgpu = { path = "crates/render-wgpu" }
 laminis-tablet = { path = "crates/tablet" }
 laminis-text = { path = "crates/text" }
+octotablet = { path = "crates/octotablet" }
 # --- Crates.io ---
 anyhow = "1"
 bytemuck = { version = "1.21", features = ["derive"] }
@@ -38,7 +40,6 @@ glam = { version = "0.33", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lyon_tessellation = "1.0.23"
 lz4_flex = "0.11"
-octotablet = "0.1"
 pollster = "0.4"
 raw-window-handle = "0.6"
 skrifa = "0.44"

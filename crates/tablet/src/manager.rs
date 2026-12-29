@@ -3,12 +3,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::Vec2;
+use octotablet::tool::ButtonCode;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::curve::PressureCurve;
-use crate::event::TabletEvent;
+use crate::event::{PadEvent, TabletEvent};
+use crate::pad::Pads;
 use crate::pose::StylusPose;
-use crate::tool::{StylusButton, StylusState, StylusToolKind};
+use crate::tool::{StylusButton, StylusState, StylusToolKind, ToolIdentity};
 
 #[derive(thiserror::Error, Debug)]
 pub enum TabletError {
@@ -30,6 +32,8 @@ pub struct TabletManager {
     active_tool: Option<StylusState>,
     tool_id_map: HashMap<octotablet::tool::ID, u64>,
     next_tool_id: u64,
+    identities: HashMap<u64, ToolIdentity>,
+    pads: Pads,
     start_time: Instant,
     injected_events: Vec<TabletEvent>,
 }
@@ -48,6 +52,8 @@ impl TabletManager {
                 active_tool: None,
                 tool_id_map: HashMap::new(),
                 next_tool_id: 1,
+                identities: HashMap::new(),
+                pads: Pads::default(),
                 start_time: Instant::now(),
                 injected_events: Vec::new(),
             }),
@@ -64,6 +70,8 @@ impl TabletManager {
             active_tool: None,
             tool_id_map: HashMap::new(),
             next_tool_id: 1,
+            identities: HashMap::new(),
+            pads: Pads::default(),
             start_time: Instant::now(),
             injected_events: Vec::new(),
         }
@@ -109,18 +117,23 @@ impl TabletManager {
         self.active_tool.as_ref().and_then(|t| t.last_pose)
     }
 
+    /// What tells a tool from others, by the number events have for it.
+    pub fn tool_identity(&self, tool_id: u64) -> Option<&ToolIdentity> {
+        self.identities.get(&tool_id)
+    }
+
     /// Pumps the native tablet event loop, translates events, applies pressure curves,
     /// and returns all pending events since the last pump call.
     pub fn pump_events(&mut self) -> Result<Vec<TabletEvent>, TabletError> {
-        let mut events = std::mem::take(&mut self.injected_events);
-
-        // Update active state based on injected events first
-        for ev in &events {
-            self.apply_event_to_state(ev);
+        let mut events = Vec::new();
+        for ev in std::mem::take(&mut self.injected_events) {
+            self.take_event(ev, &mut events);
         }
 
         enum PendingEvent {
-            In,
+            In {
+                surface: Option<usize>,
+            },
             Down,
             Pose {
                 position: Vec2,
@@ -132,12 +145,16 @@ impl TabletManager {
             Up,
             Out,
             Button {
-                button_id: octotablet::tool::ButtonID,
+                button: StylusButton,
                 pressed: bool,
             },
         }
+        enum Pending {
+            Tool(octotablet::tool::ID, StylusToolKind, ToolIdentity, PendingEvent),
+            Pad(u64, PadEvent),
+        }
 
-        let pending: Vec<(octotablet::tool::ID, StylusToolKind, PendingEvent)> = {
+        let pending: Vec<Pending> = {
             let BackendState::Native(ref mut native_manager) = self.backend else {
                 return Ok(events);
             };
@@ -147,13 +164,18 @@ impl TabletManager {
                 .map_err(|e| TabletError::PumpFailed(e.to_string()))?;
 
             let mut list = Vec::new();
+            let mut on_pads = Vec::new();
             for event in raw_events {
+                if let octotablet::events::Event::Pad { pad, event } = event {
+                    self.pads.read(pad, &event, &mut on_pads);
+                    list.extend(on_pads.drain(..).map(|(id, event)| Pending::Pad(id, event)));
+                }
                 if let octotablet::events::Event::Tool { tool, event } = event {
                     let tool_id = tool.id();
                     let kind = convert_tool_type(tool.tool_type);
 
                     let p_ev = match event {
-                        octotablet::events::ToolEvent::In { .. } => PendingEvent::In,
+                        octotablet::events::ToolEvent::In { surface, .. } => PendingEvent::In { surface },
                         octotablet::events::ToolEvent::Down => PendingEvent::Down,
                         octotablet::events::ToolEvent::Pose(pose) => PendingEvent::Pose {
                             position: Vec2::new(pose.position[0], pose.position[1]),
@@ -165,26 +187,40 @@ impl TabletManager {
                         octotablet::events::ToolEvent::Up => PendingEvent::Up,
                         octotablet::events::ToolEvent::Out => PendingEvent::Out,
                         octotablet::events::ToolEvent::Button { button_id, pressed } => {
-                            PendingEvent::Button { button_id, pressed }
+                            let Some(button) = convert_button(button_id.code()) else {
+                                continue;
+                            };
+                            PendingEvent::Button { button, pressed }
                         }
                         _ => continue,
                     };
 
-                    list.push((tool_id, kind, p_ev));
+                    let identity = ToolIdentity {
+                        hardware_id: tool.hardware_id.map(|id| id.get()),
+                        name: tool.name.clone(),
+                    };
+                    list.push(Pending::Tool(tool_id, kind, identity, p_ev));
                 }
             }
             list
         };
 
         let now = self.start_time.elapsed();
-        for (raw_id, kind, p_ev) in pending {
+        for item in pending {
+            let (raw_id, kind, identity, p_ev) = match item {
+                Pending::Tool(raw_id, kind, identity, p_ev) => (raw_id, kind, identity, p_ev),
+                Pending::Pad(pad_id, event) => {
+                    self.take_event(TabletEvent::Pad { pad_id, event }, &mut events);
+                    continue;
+                }
+            };
             let tool_id = self.get_or_assign_tool_id(&raw_id);
+            self.identities.insert(tool_id, identity);
             match p_ev {
-                PendingEvent::In => {
+                PendingEvent::In { surface } => {
                     let pose = StylusPose::new(Vec2::ZERO, 0.0, now);
-                    let ev = TabletEvent::ProximityIn { tool_id, kind, pose };
-                    self.apply_event_to_state(&ev);
-                    events.push(ev);
+                    let ev = TabletEvent::ProximityIn { tool_id, kind, pose, surface };
+                    self.take_event(ev, &mut events);
                 }
                 PendingEvent::Down => {
                     let last_pose = self
@@ -197,8 +233,7 @@ impl TabletManager {
                         kind,
                         pose: last_pose,
                     };
-                    self.apply_event_to_state(&ev);
-                    events.push(ev);
+                    self.take_event(ev, &mut events);
                 }
                 PendingEvent::Pose {
                     position,
@@ -223,8 +258,7 @@ impl TabletManager {
                         pose: stylus_pose,
                         is_down,
                     };
-                    self.apply_event_to_state(&ev);
-                    events.push(ev);
+                    self.take_event(ev, &mut events);
                 }
                 PendingEvent::Up => {
                     let last_pose = self
@@ -237,24 +271,20 @@ impl TabletManager {
                         kind,
                         pose: last_pose,
                     };
-                    self.apply_event_to_state(&ev);
-                    events.push(ev);
+                    self.take_event(ev, &mut events);
                 }
                 PendingEvent::Out => {
                     let ev = TabletEvent::ProximityOut { tool_id, kind };
-                    self.apply_event_to_state(&ev);
-                    events.push(ev);
+                    self.take_event(ev, &mut events);
                 }
-                PendingEvent::Button { button_id, pressed } => {
-                    let button = convert_button_id(button_id);
+                PendingEvent::Button { button, pressed } => {
                     let ev = TabletEvent::Button {
                         tool_id,
                         kind,
                         button,
                         pressed,
                     };
-                    self.apply_event_to_state(&ev);
-                    events.push(ev);
+                    self.take_event(ev, &mut events);
                 }
             }
         }
@@ -273,9 +303,26 @@ impl TabletManager {
         }
     }
 
+    /// Follows an event and passes it on. A button that is held when the pen
+    /// goes, which includes going to another window, is let go before that.
+    fn take_event(&mut self, event: TabletEvent, out: &mut Vec<TabletEvent>) {
+        if let TabletEvent::ProximityOut { tool_id, kind } = event
+            && let Some(st) = self.active_tool.as_mut().filter(|st| st.tool_id == tool_id)
+        {
+            out.extend(st.pressed_buttons.drain(..).map(|button| TabletEvent::Button {
+                tool_id,
+                kind,
+                button,
+                pressed: false,
+            }));
+        }
+        self.apply_event_to_state(&event);
+        out.push(event);
+    }
+
     fn apply_event_to_state(&mut self, event: &TabletEvent) {
         match *event {
-            TabletEvent::ProximityIn { tool_id, kind, pose } => {
+            TabletEvent::ProximityIn { tool_id, kind, pose, .. } => {
                 let mut state = StylusState::new(tool_id, kind);
                 state.in_proximity = true;
                 state.last_pose = Some(pose);
@@ -286,8 +333,6 @@ impl TabletManager {
                     if st.tool_id == tool_id {
                         st.in_proximity = false;
                         st.is_down = false;
-                        st.barrel1_pressed = false;
-                        st.barrel2_pressed = false;
                     }
                 }
             }
@@ -317,13 +362,13 @@ impl TabletManager {
             }
             TabletEvent::Button { button, pressed, .. } => {
                 if let Some(ref mut st) = self.active_tool {
-                    match button {
-                        StylusButton::Barrel1 => st.barrel1_pressed = pressed,
-                        StylusButton::Barrel2 => st.barrel2_pressed = pressed,
-                        _ => {}
+                    st.pressed_buttons.retain(|held| *held != button);
+                    if pressed {
+                        st.pressed_buttons.push(button);
                     }
                 }
             }
+            TabletEvent::Pad { .. } => {}
         }
     }
 }
@@ -339,11 +384,27 @@ fn convert_tool_type(tool_type: Option<octotablet::tool::Type>) -> StylusToolKin
     }
 }
 
-fn convert_button_id(_button_id: octotablet::tool::ButtonID) -> StylusButton {
-    // `octotablet` 0.1.0 hashes `ButtonID` in its `Debug` impl and emits
-    // `pressed: true` even on `StylusButtonUp` on Windows Ink, so we cannot
-    // reliably distinguish barrel buttons from tip contact yet.
-    StylusButton::Other(0)
+/// Which button of the pen a system means, or `None` for the tip, which is told
+/// by the events for touching.
+fn convert_button(code: ButtonCode) -> Option<StylusButton> {
+    // `linux/input-event-codes.h`
+    const BTN_TOUCH: u32 = 0x14a;
+    const BTN_STYLUS: u32 = 0x14b;
+    const BTN_STYLUS2: u32 = 0x14c;
+    const BTN_STYLUS3: u32 = 0x149;
+    // Windows Ink has a single barrel button.
+    const GUID_TIPBUTTON: u128 = 0x039143d3_78cb_449c_a8e7_67d18864c332;
+    const GUID_BARRELBUTTON: u128 = 0xf0720328_663b_418f_85a6_9531ae3ecdfa;
+
+    Some(match code {
+        ButtonCode::Evdev(BTN_TOUCH) | ButtonCode::Ink(GUID_TIPBUTTON) => return None,
+        ButtonCode::Evdev(BTN_STYLUS) | ButtonCode::Ink(GUID_BARRELBUTTON) => StylusButton::Barrel1,
+        ButtonCode::Evdev(BTN_STYLUS2) => StylusButton::Barrel2,
+        ButtonCode::Evdev(BTN_STYLUS3) => StylusButton::Barrel3,
+        ButtonCode::Evdev(code) => StylusButton::Other(code),
+        // Its first part tells the GUIDs of buttons apart.
+        ButtonCode::Ink(guid) => StylusButton::Other((guid >> 96) as u32),
+    })
 }
 
 #[cfg(test)]
@@ -383,5 +444,42 @@ mod tests {
         let events2 = manager.pump_events().unwrap();
         assert_eq!(events2.len(), 1);
         assert!(!manager.is_drawing());
+    }
+
+    #[test]
+    fn a_held_button_is_let_go_when_the_pen_leaves() {
+        let (tool_id, kind) = (1, StylusToolKind::Pen);
+        let button = |button, pressed| TabletEvent::Button { tool_id, kind, button, pressed };
+        let pose = StylusPose::new(Vec2::ZERO, 0.0, Duration::ZERO);
+        let out = TabletEvent::ProximityOut { tool_id, kind };
+        let mut manager = TabletManager::new_fallback();
+
+        manager.inject_event(TabletEvent::ProximityIn { tool_id, kind, pose, surface: None });
+        manager.inject_event(button(StylusButton::Barrel1, true));
+        manager.inject_event(button(StylusButton::Barrel2, true));
+        manager.inject_event(button(StylusButton::Barrel1, false));
+        manager.pump_events().unwrap();
+        let tool = manager.active_tool().unwrap();
+        assert!(!tool.is_pressed(StylusButton::Barrel1));
+        assert!(tool.is_pressed(StylusButton::Barrel2));
+
+        manager.inject_event(out);
+        assert_eq!(manager.pump_events().unwrap(), [button(StylusButton::Barrel2, false), out]);
+        // Once only.
+        manager.inject_event(out);
+        assert_eq!(manager.pump_events().unwrap(), [out]);
+    }
+
+    #[test]
+    fn the_buttons_of_both_systems_are_told_apart() {
+        let evdev = |code| convert_button(ButtonCode::Evdev(code));
+        assert_eq!(evdev(0x14b), Some(StylusButton::Barrel1));
+        assert_eq!(evdev(0x14c), Some(StylusButton::Barrel2));
+        assert_eq!(evdev(0x149), Some(StylusButton::Barrel3));
+        assert_eq!(evdev(0x100), Some(StylusButton::Other(0x100)));
+        let barrel = 0xf0720328_663b_418f_85a6_9531ae3ecdfa;
+        assert_eq!(convert_button(ButtonCode::Ink(barrel)), Some(StylusButton::Barrel1));
+        let tip = 0x039143d3_78cb_449c_a8e7_67d18864c332;
+        assert_eq!(convert_button(ButtonCode::Ink(tip)), None);
     }
 }

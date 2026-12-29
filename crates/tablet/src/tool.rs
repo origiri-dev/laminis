@@ -25,16 +25,26 @@ impl StylusToolKind {
 /// Buttons located on the stylus body or eraser end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StylusButton {
-    /// First barrel button (closest to tip, often mapped to eyedropper or right-click).
+    /// First barrel button (closest to tip).
     Barrel1,
-    /// Second barrel button (further from tip, often mapped to canvas pan or middle-click).
+    /// Second barrel button (further from tip).
     Barrel2,
     /// Third barrel button if present on advanced styluses.
     Barrel3,
     /// Eraser tip contact or tail button.
     EraserTip,
-    /// Raw device button index.
+    /// Another button, by the number the system has for it.
     Other(u32),
+}
+
+/// What tells one tool from another, also after the app was closed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ToolIdentity {
+    /// A number in the tool itself. Both ends of a pen have the same one.
+    /// Simple pens have none.
+    pub hardware_id: Option<u64>,
+    /// Its name, where the system knows one.
+    pub name: Option<String>,
 }
 
 /// Dynamic state of an active stylus tracked over time.
@@ -50,10 +60,8 @@ pub struct StylusState {
     pub is_down: bool,
     /// Most recent pose reported.
     pub last_pose: Option<StylusPose>,
-    /// Whether barrel button 1 is currently held.
-    pub barrel1_pressed: bool,
-    /// Whether barrel button 2 is currently held.
-    pub barrel2_pressed: bool,
+    /// The buttons held now, in the order they were pressed.
+    pub pressed_buttons: Vec<StylusButton>,
 }
 
 impl StylusState {
@@ -64,9 +72,13 @@ impl StylusState {
             in_proximity: false,
             is_down: false,
             last_pose: None,
-            barrel1_pressed: false,
-            barrel2_pressed: false,
+            pressed_buttons: Vec::new(),
         }
+    }
+
+    /// Whether a button is held.
+    pub fn is_pressed(&self, button: StylusButton) -> bool {
+        self.pressed_buttons.contains(&button)
     }
 
     /// Returns the last known stylus position if available.
